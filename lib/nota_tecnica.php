@@ -58,10 +58,18 @@ const SUBPLAN_FUENTES = ['LISTADO_CAPITA', 'CONTRATO_EVENTO', 'LISTADO_EVENTO_SA
  * Subplán que corresponde a una línea de la Maestra Tarifaria según su contrato (fase 7D). En EVENTO depende de la categoría del
  * COD GEN: NO POS → EVENTO NO PBS; si no, EVENTO POS. La clasificación CAPITA / EVENTO sale del catálogo de subplanes.
  */
-function nt_subplan_linea(string $contrato, ?string $posNoPos): ?string {
+/**
+ * Excepción a la financiación de la UPC (pedido del usuario, 2026-12-11): COD GEN «POS Y NO POS» (financiado por la UPC solo para ciertos
+ * diagnósticos). Si su COD MUTUAL está en el Contrato Evento, la línea EVENTO se gestiona en EVENTO POS y EVENTO NO PBS a la vez (más
+ * TRANSFERENCIA DE PENDIENTES por su parte POS y, si está en esos listados, también CAPITA / EVENTO SAS). Sin contrato se trata como POS.
+ */
+const NT_POS_EXCEPCION = 'POS Y NO POS';
+function nt_excepcion_upc(?string $posNoPos): bool { return _u($posNoPos) === NT_POS_EXCEPCION; }
+
+function nt_subplan_linea(string $contrato, ?string $posNoPos, bool $enCtrEvento = false): ?string {
     return match ($contrato) {
         'CAPITA' => 'CAPITA PBS', 'EVENTO SAS' => 'EVENTO SAS SIN AUTORIZACION', 'CONSORCIO' => 'CONSORCIO',
-        'EVENTO' => _u($posNoPos) === 'NO POS' ? 'EVENTO NO PBS' : 'EVENTO POS',
+        'EVENTO' => _u($posNoPos) === 'NO POS' ? 'EVENTO NO PBS' : (nt_excepcion_upc($posNoPos) && $enCtrEvento ? 'EVENTO POS + EVENTO NO PBS' : 'EVENTO POS'),
         default => null,
     };
 }
@@ -237,10 +245,11 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
     $codGen = array_fill_keys(array_map('_u', $pdo->query('SELECT cod_gen_audifarma FROM cat_molecula')->fetchAll(PDO::FETCH_COLUMN)), true);
     $posNoPos = [];
     $molCat = []; // COD GEN (moléculas) por COD AUF: descripción y COD GEN SIESA (= Cód. Medicar), que no se editan en la Maestra Tarifaria
-    foreach ($pdo->query('SELECT cod_gen_audifarma, pos_no_pos, descripcion_general, codigo_medicar, clasificacion_entrega FROM cat_molecula') as $r) {
+    foreach ($pdo->query('SELECT cod_gen_audifarma, pos_no_pos, descripcion_general, codigo_medicar, clasificacion_entrega, riesgo_dm, gestion_bodega FROM cat_molecula') as $r) {
         $posNoPos[_u($r['cod_gen_audifarma'])] = $r['pos_no_pos'];
+        // [3] [4]: tipo de riesgo DM y gestión Bodega / SAF del COD GEN (pedido del usuario, 2026-12-11), solo informativos en la Maestra Tarifaria
         $molCat[_u($r['cod_gen_audifarma'])] = [mb_strtoupper(trim((string) $r['descripcion_general'])) ?: null, trim((string) $r['codigo_medicar']) ?: null,
-            trim((string) $r['clasificacion_entrega']) ?: null];
+            trim((string) $r['clasificacion_entrega']) ?: null, trim((string) $r['riesgo_dm']) ?: null, trim((string) $r['gestion_bodega']) ?: null];
     }
     // Catálogo de subplanes: clasificación CAPITA / EVENTO (fase 7D)
     $subplanCat = [];
@@ -330,9 +339,11 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
         foreach ($siesaLinea['_por_plu'] as &$x) $x['atc'] = $atc($x['atc']);
         unset($x);
         $k = (string) $it['contrato']; $esCapita = $k === 'CAPITA';
-        $subplanLinea = nt_subplan_linea($k, $posNoPos[_u($it['cod_auf'])] ?? null);
+        // excepción UPC (2026-12-11): con el COD MUTUAL en el Contrato Evento, la línea EVENTO va en EVENTO POS + EVENTO NO PBS
+        $excepUpc = nt_excepcion_upc($posNoPos[_u($it['cod_auf'])] ?? null) && $j !== '' && isset($contrato[$j]);
+        $subplanLinea = nt_subplan_linea($k, $posNoPos[_u($it['cod_auf'])] ?? null, $excepUpc);
         // MEDICAR en el subplán de la línea: EVENTO va en EVENTO POS o EVENTO NO PBS según el POS / NO POS del COD GEN (2026-10-19)
-        $subplanesMed = $subplanLinea !== null ? [$subplanLinea] : (NT_SUBPLAN_MEDICAR[$k] ?? []);
+        $subplanesMed = $subplanLinea !== null ? explode(' + ', $subplanLinea) : (NT_SUBPLAN_MEDICAR[$k] ?? []);
         // la línea se valida con sus PLU activos en la Maestra Tarifaria (el PLU inactivo no genera errores)
         $medLinea = _nt_medicar($siesaLinea['_plus'], $d, $subplanesMed, $medPlu, $medCum);
         $f = in_array((string) $it['tipo_producto'], ['714', '799'], true) ? (string) $it['tipo_producto'] : nt_tipo_producto($d);
@@ -447,7 +458,11 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
             elseif ((float) $it['precio_venta'] <= 1 && !$it['precio1_aprobado_en']) $motivo('NT04', 'ERROR', 'Precio igual a 1: pendiente de aprobación del Administrador');
             if (str_starts_with($cumCodigo, '(ERROR)')) $motivo('NT05', 'ERROR', "El CUM $d no está enlazado con $j en la Maestra Mutual Ser"
                 . ($codigosCum ? ' (allí está con ' . implode(', ', array_keys($codigosCum)) . ')' : ''));
-            if (str_starts_with($cumCodigo, '(AGREGAR)')) $motivo('NT07', 'ALERTA', "El CUM $d no está enlazado con ningún código de la Maestra Tarifaria");
+            // NT07 «CUM no enlazado con la Maestra Mutual Ser» (nombre del usuario, 2026-12-14): o el CUM no está en esa maestra, o está con un ID
+            // MUTUAL que no se usa en la Maestra Tarifaria
+            if (str_starts_with($cumCodigo, '(AGREGAR)')) $motivo('NT07', 'ALERTA', 'CUM no enlazado con la Maestra Mutual Ser: ' . ($codigosCum
+                ? "allí el CUM $d está con " . implode(', ', array_keys($codigosCum)) . ", que no se usa en la Maestra Tarifaria (la línea tiene $j): corregir el COD MUTUAL o pedir a Mutual Ser el enlace con $j"
+                : "el CUM $d no está en la Maestra Mutual Ser: pedir a Mutual Ser que lo enlace con el COD MUTUAL $j"));
             if (preg_match('/^\d+-\d+$/', $d)) {
                 $inv = $invima[$d] ?? null;
                 // Decisión del usuario (2026-09-29):
@@ -504,10 +519,12 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
                     . ': revisar el código Medicar del COD AUF ' . $e . ' en el catálogo COD GEN');
             }
             // NT28: el subplán de la línea debe estar parametrizado (activo, con clasificación CAPITA / EVENTO)
-            $spc = $subplanLinea !== null ? ($subplanCat[$subplanLinea] ?? null) : null;
-            if (!$spc || !(int) $spc['activo'] || !in_array($spc['clasificacion'], ['CAPITA', 'EVENTO'], true)) {
-                $motivo('NT28', 'ALERTA', $subplanLinea === null ? "El contrato «{$k}» no tiene subplán definido" : "El subplán $subplanLinea no está parametrizado"
-                    . ($spc ? (!(int) $spc['activo'] ? ' (inactivo)' : ' (sin clasificación CAPITA / EVENTO)') : ' (no existe en el catálogo)') . ': parametrizarlo en Catálogos → Subplanes Medicar');
+            foreach ($subplanLinea !== null ? $subplanesMed : [null] as $spL) { // la excepción UPC tiene dos subplanes
+                $spc = $spL !== null ? ($subplanCat[$spL] ?? null) : null;
+                if (!$spc || !(int) $spc['activo'] || !in_array($spc['clasificacion'], ['CAPITA', 'EVENTO'], true)) {
+                    $motivo('NT28', 'ALERTA', $spL === null ? "El contrato «{$k}» no tiene subplán definido" : "El subplán $spL no está parametrizado"
+                        . ($spc ? (!(int) $spc['activo'] ? ' (inactivo)' : ' (sin clasificación CAPITA / EVENTO)') : ' (no existe en el catálogo)') . ': parametrizarlo en Catálogos → Subplanes Medicar');
+                }
             }
             // NT29: la línea debe tener un solo PLU activo EN LA MAESTRA TARIFARIA (la MT manda, 2026-11-05); no aplica a insumos (799) ni a
             // VITAL NO DISPONIBLE (aclaración del usuario, 2026-10-19) ni a los CUM aprobados con varios PLU
@@ -528,7 +545,7 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
             $cfU = _u($d);
             $enSasLista = isset($sasCum[$cfU]) || isset($sasCod[$e]);
             $nt32 = null; $nt32Reemplazo = false;
-            if (!$noPos && $k === 'EVENTO') {
+            if (!$noPos && $k === 'EVENTO' && !$excepUpc) { // la excepción UPC lleva la línea EVENTO aunque vaya por CAPITA / EVENTO SAS
                 // con la línea CAPITA / EVENTO SAS activa (la reemplaza) o ya retirada antes (nt_quitada, p.ej. NT27): en el segundo caso el
                 // producto quedaría sin línea, así que solo se marca y el usuario decide (2026-11-20); la migración M042 retira solo los primeros
                 $lin = fn(string $c) => isset($activasCf[$cfU][$c]) ? 'activa' : (isset($quitadasCf["$cfU|$c"]) ? 'quitada' : null);
@@ -591,6 +608,8 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
         $siesaLinea['cod_gen_catalogo'] = $molCat[$e][1] ?? null;
         // clasificación de entrega: del catálogo COD GEN por el COD AUF (no se valida con SIESA ni MEDICAR)
         $siesaLinea['clasificacion_entrega'] = $molCat[$e][2] ?? null;
+        $siesaLinea['riesgo_dm'] = $molCat[$e][3] ?? null;
+        $siesaLinea['gestion_bodega'] = $molCat[$e][4] ?? null;
         // Un PLU por fila; el activar / inactivar es por PLU + CONTRATO: el PLU inactivo de una línea activa sale INACTIVO en su fila,
         // sin reglas (la línea se sigue validando con sus demás PLU)
         if (count($porPlu) > 1) foreach ($porPlu as $plu => &$x) {
@@ -606,7 +625,8 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
         unset($x, $siesaLinea['_plus'], $siesaLinea['_por_plu']);
         $filas[] = $fila + $siesaLinea + ['plu' => count($porPlu) === 1 ? (string) array_key_first($porPlu) : null, 'activo_linea' => (int) $it['activo'],
             'contrato_vista' => nt_contrato_vista($k), 'medicar' => $medLinea['medicar'], 'plu_medicar' => $medLinea['plu_medicar'],
-            'subplan' => $subplanLinea, 'clasificacion' => $subplanLinea !== null ? ($subplanCat[$subplanLinea]['clasificacion'] ?? null) : null] + [
+            'subplan' => $subplanLinea, 'clasificacion' => $subplanLinea !== null ? ($subplanCat[$subplanesMed[0]]['clasificacion'] ?? null) : null] + [
+            'excepcion_upc' => $excepUpc, // POS Y NO POS en el Contrato Evento (2026-12-11)
             'tarifa_capita' => $tarifaCapita,
             'precio_capita_ok' => $precioCapitaOk,
             'tipo_producto' => $f,
@@ -782,7 +802,7 @@ function _nt_medicar(array $plus, string $cum, array $subplanes, array $medPlu, 
 }
 
 /** Columnas de la Maestra Tarifaria que se pueden filtrar. */
-const NT_FILTRABLES = ['contrato_vista', 'cum', 'cum_facturar', 'fecha', 'cod_auf', 'tipo_producto', 'clasificacion_entrega', 'descripcion', 'cod_gen_siesa', 'cod_mutual',
+const NT_FILTRABLES = ['contrato_vista', 'cum', 'cum_facturar', 'fecha', 'cod_auf', 'tipo_producto', 'clasificacion_entrega', 'riesgo_dm', 'gestion_bodega', 'descripcion', 'cod_gen_siesa', 'cod_mutual',
     'contrato_evento', 'referencia_siesa', 'descripcion_siesa', 'atc', 'ffm_rips', 'umm_rips', 'upr_rips', 'medicar', 'plu_medicar', 'subplan', 'clasificacion',
     'precio_venta', 'iva', 'contrato', 'en_contrato', 'precio_correcto', 'cum_codigo', 'estado', 'reglas',
     'precio_final', 'precio_contrato', 'precio_maximo', 'precio_regulado', 'cumple_regulado', 'tarifa_capita', 'precio_capita_ok', 'activo_estado'];
@@ -816,6 +836,8 @@ function _nt_filtrar(array $filas, array $filtros, ?string $excluir = null): arr
                 continue;
             }
             $x = _u(_nt_celda($f, $k));
+            // excepción UPC (2026-12-11): la línea «EVENTO POS + EVENTO NO PBS» también sale al filtrar EVENTO POS o EVENTO NO PBS
+            if ($k === 'subplan' && is_array($v) && str_contains($x, ' + ') && array_intersect_key(array_flip(explode(' + ', $x)), $v)) continue;
             if (is_array($v) ? !isset($v[$x]) : !str_contains($x, $v)) return false;
         }
         return true;
@@ -869,9 +891,10 @@ function nt_lineas_faltantes(PDO $pdo): array {
         $noPos = _u($posNoPos[$e] ?? '') === 'NO POS';
         $enCapita = !$noPos && isset($capita[$e]);
         $enSas = !$noPos && (isset($sasCum[$cf]) || isset($sasCod[$e])) && $ctr;
+        $excep = nt_excepcion_upc($posNoPos[$e] ?? '') && $ctr; // excepción UPC: también la línea EVENTO (2026-12-11)
         $requeridos = array_filter([
             'CAPITA' => $enCapita ? $capita[$e] : false,
-            'EVENTO' => $ctr && !$enCapita && !$enSas ? $valorCtr : false,
+            'EVENTO' => $ctr && ((!$enCapita && !$enSas) || $excep) ? $valorCtr : false,
             // EVENTO SAS: Listado EVENTO SAS y el COD MUTUAL en el Contrato Evento (2026-11-11: solo entra si está en el contrato)
             'EVENTO SAS' => $enSas ? $valorCtr : false,
         ], fn($x) => $x !== false);
@@ -1598,9 +1621,25 @@ function nt_sugerencia(PDO $pdo, string $codAuf, string $cumFacturar, string $co
     $r['contratos'] = $noPos ? ['EVENTO']
         : (array_values(array_filter([$r['tarifa_capita'] !== null ? 'CAPITA' : null, $r['en_evento_sas'] ? 'EVENTO SAS' : null])) ?: ['EVENTO']);
     if ($noPos) $r['contrato_sugerido'] = 'EVENTO';
+    // excepción UPC (2026-12-11): con el COD MUTUAL en el Contrato Evento también va la línea EVENTO (EVENTO POS + EVENTO NO PBS)
+    $r['excepcion_upc'] = nt_excepcion_upc($r['molecula']['pos_no_pos'] ?? null) && !empty($r['contrato_evento']);
+    if ($r['excepcion_upc'] && !in_array('EVENTO', $r['contratos'], true)) $r['contratos'][] = 'EVENTO';
     // contratos en los que el producto aún no está (2026-11-11): no se incluyen en la Maestra Tarifaria hasta que esté en el contrato
     $r['fuera_de_contrato'] = [];
     foreach ($r['contratos'] as $k) if ($m = nt_fuera_de_contrato($r, $k)) $r['fuera_de_contrato'][$k] = $m;
+    // Precio M que ya tiene el COD MUTUAL en la Maestra Tarifaria (opción A del usuario, 2026-12-11): la línea nueva EVENTO / EVENTO SAS se
+    // crea con ese precio y no se pide la calculadora. Misma regla de nt_calcular: el mayor PRECIO DE VENTA + IVA de las líneas activas
+    // del contrato con ese COD MUTUAL (en CAPITA el precio es la tarifa del Listado Cápita).
+    $r['m_grupo'] = [];
+    if ($r['cod_mutual'] !== null) {
+        $st = $pdo->prepare('SELECT precio_venta, iva FROM nt_item WHERE activo = 1 AND contrato = ? AND UPPER(cod_mutual) = ? AND precio_venta IS NOT NULL');
+        foreach (['EVENTO', 'EVENTO SAS'] as $k) {
+            $st->execute([$k, $r['cod_mutual']]);
+            $mx = null;
+            foreach ($st as $x) $mx = max($mx ?? 0, round((float) $x['precio_venta'] * (1 + (float) $x['iva'])));
+            if ($mx !== null && $mx > 1) $r['m_grupo'][$k] = (float) $mx;
+        }
+    }
     return $r;
 }
 
@@ -1775,7 +1814,7 @@ function nt_exportar(PDO $pdo, string $destino, array $filtros = [], bool $soloE
     $enc = ['ESTADO', 'FECHA DE CREACION', 'CONTRATO', 'SUBPLAN', 'CUM', 'CUM FACTURAR', 'COD AUF', 'TIPO PRODUCTO', 'DESCRIPCION', 'COD GEN SIESA',
             'PLU', 'DESCRIPCION COMPLETA', 'ATC', 'COD MUTUAL', 'CONTRATO EVENTO', "PRECIO DE VENTA $anio", 'IVA', 'PRECIO FINAL + IVA', '¿ESTA EN EL CONTRATO?',
             'PRECIO CONTRATO', '¿PRECIO CORRECTO - M?', 'PRECIO REGULADO', 'FORMA FARMACEUTICA RIPS', 'CONCENTRACION RIPS', 'UNIDAD MEDIDA RIPS',
-            'CLASIFICACION DE ENTREGA', 'OBSERVACIONES'];
+            'CLASIFICACION DE ENTREGA', 'TIPOS DE RIESGOS DM', 'GESTION BODEGA O SAF', 'OBSERVACIONES'];
     if ($soloErrores) $enc[] = 'CÓMO CORREGIR';
     $accion = $pdo->query("SELECT codigo, accion_sugerida FROM proc_regla WHERE codigo LIKE 'NT%'")->fetchAll(PDO::FETCH_KEY_PAIR);
     $num = fn($v) => $v === null || $v === '' ? null : (float) $v;
@@ -1791,7 +1830,7 @@ function nt_exportar(PDO $pdo, string $destino, array $filtros = [], bool $soloE
                    $num($f['precio_venta']), $num($f['iva']), $num($f['precio_final']), $f['en_contrato'],
                    $f['precio_contrato'] === null ? ($f['contrato'] === 'CAPITA' ? 'NO ESTA EN EL LISTADO CAPITA' : 'NO ESTA EN EL CONTRATO') : $num($f['precio_contrato']),
                    $num($f['precio_maximo']), $num($f['precio_regulado']), $f['ffm_rips'], $f['umm_rips'], $f['upr_rips'], $f['clasificacion_entrega'],
-                   $obs,
+                   $f['riesgo_dm'], $f['gestion_bodega'], $obs,
                    ...($soloErrores ? [implode(' · ', array_unique(array_map(fn($m) => "{$m['codigo']}: " . ($accion[$m['codigo']] ?? ''), $f['motivos'])))] : [])];
         }
     })();

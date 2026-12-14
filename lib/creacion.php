@@ -8,7 +8,8 @@
  *   R4  precio de la Maestra Tarifaria: línea del contrato del subplán principal (decisión P5-1), su ¿PRECIO CORRECTO- M?.
  *   R5  nunca precio «Validar» (E13 lo impide antes de crear).
  *   R6  Medicar: PRECIO UM VENTA = unitario; PRECIO UN COMPLETA = unitario × presentación.
- *   R9  subplanes del catálogo: una fila por subplán asignado (listas en que está el producto), con el precio de su línea.
+ *   R9  subplanes del catálogo: una fila por subplán asignado (listas en que está el producto). Precio único (pedido del usuario,
+ *       2026-11-26): SIESA y todos los subplanes de MEDICAR llevan el mismo precio de creación (el M de la línea principal).
  *   R11 lote y fechas por parámetro (LOTE_CODIGO, LOTE_FECHA_CREACION, LOTE_FECHA_VENCIMIENTO).
  *   Moléculas que ya existen en Medicar no van en el archivo 5 (aclaración del usuario sobre A03).
  */
@@ -150,7 +151,8 @@ function cre_armar(PDO $pdo, array $items): array {
         $codigo = "{$m['codigo_medicar']}_{$p['codigo']}_{$lab}";
         $unidadPres = (int) $i['unidad_presentacion'];
         $grupoImp = $grupo[_u($i['iva'])] ?? null;
-        $precio = isset($c['precio_m']) && $c['precio_m'] !== null ? (float) $c['precio_m'] : (isset($c['precio']) ? (float) $c['precio'] : null);
+        $precio = isset($c['precio_creacion']) ? (float) $c['precio_creacion']
+            : (isset($c['precio_m']) && $c['precio_m'] !== null ? (float) $c['precio_m'] : (isset($c['precio']) ? (float) $c['precio'] : null));
         $subplanes = $c['subplanes'] ?? ['EVENTO POS'];
         $out[] = [
             'item_id' => (int) $i['id'], 'fila' => (int) $i['fila'], 'codigo' => $codigo,
@@ -159,7 +161,8 @@ function cre_armar(PDO $pdo, array $items): array {
             'grupo_farmacologico' => $m['grupo_farmacologico'], 'via_administracion' => $m['via_administracion'], 'cadena_frio' => $m['cadena_frio'],
             'cantidad_tope' => (string) $m['cantidad_tope'] !== '' ? $m['cantidad_tope'] : '0', // vacía en COD GEN: el Excel envía 0
             // CATEGORIA PBS de COD GEN (POS / NO POS) en el texto del Excel (PBS / NO PBS)
-            'categoria_pbs' => _u($m['pos_no_pos']) === 'NO POS' ? 'NO PBS' : (_u($m['pos_no_pos']) === 'POS' ? 'PBS' : $m['pos_no_pos']),
+            // excepción UPC «POS Y NO POS» (2026-12-11): PBS (es financiado por la UPC en ciertos diagnósticos); sus subplanes llevan EVENTO NO PBS
+            'categoria_pbs' => _u($m['pos_no_pos']) === 'NO POS' ? 'NO PBS' : (in_array(_u($m['pos_no_pos']), ['POS', NT_POS_EXCEPCION], true) ? 'PBS' : $m['pos_no_pos']),
             'presentacion' => $presTxt, 'presentacion_codigo' => $p['codigo'], 'unidad_orden' => $p['unidad_orden'], 'laboratorio_codigo' => $lab,
             'unidad_presentacion' => $unidadPres,
             // f120_id_unidad_inventario: si la presentación es por 1, la unidad de orden; si no, UND (como el script)
@@ -173,8 +176,8 @@ function cre_armar(PDO $pdo, array $items): array {
             'presentacion_1' => $i['presentacion_1'], 'forma_farmaceutica_rips' => $i['forma_farmaceutica_rips'], 'concentracion_rips' => $i['concentracion_rips'],
             'unidad_medida_rips' => $i['unidad_medida_rips'],
             'id_mutual' => $c['cod_mutual'] ?? null, 'precio' => $precio, 'subplanes' => $subplanes,
-            // precio de cada subplán en Medicar: el ¿PRECIO CORRECTO- M? de su línea de la Maestra Tarifaria (CAPITA / EVENTO SAS / EVENTO)
-            'precios_subplan' => array_map(fn($s) => isset($c['lineas'][$s]) ? ($c['lineas'][$s]['precio_m'] ?? $c['lineas'][$s]['precio']) : $precio, $subplanes),
+            // precio de cada subplán en Medicar: el mismo precio de creación de SIESA (pedido del usuario, 2026-11-26: deben coincidir)
+            'precios_subplan' => array_map(fn($s) => $precio, $subplanes),
             'subplanes_id' => array_map(fn($s) => $subplan[_u($s)] ?? null, $subplanes),
             // CONTRATO (columna Y del Excel): CAPITA si está en el Listado Cápita (tipo de servicio CAPITACION), si no EVENTO
             'contrato' => str_starts_with(_u($capita[$e] ?? ''), 'CAPITA') ? 'CAPITA' : 'EVENTO',
@@ -290,6 +293,56 @@ function cre_historial(PDO $pdo): array {
     return $pdo->query("SELECT e.id, e.inicio, e.creados, e.alertas, u.nombre AS usuario,
                                (SELECT $lista FROM prod_producto p WHERE p.ejecucion_id = e.id) AS codigos
                           FROM aud_ejecucion e LEFT JOIN seg_usuario u ON u.id = e.usuario_id WHERE e.resultado = 'CREADO' ORDER BY e.id DESC LIMIT 100")->fetchAll();
+}
+
+/**
+ * Productos creados (pedido del usuario, 2026-12-14): uno por fila, con su estado y si ya está en el Maestro SIESA / la Maestra MEDICAR vigentes
+ * (el código de producto es el PLU).
+ */
+function cre_productos(PDO $pdo): array {
+    $siesa = []; $medicar = [];
+    if ($c = _carga_vigente($pdo, 'MAESTRO_SIESA')) { $st = $pdo->prepare('SELECT DISTINCT UPPER(referencia) FROM ref_siesa_item WHERE carga_id = ?'); $st->execute([$c]); $siesa = array_fill_keys($st->fetchAll(PDO::FETCH_COLUMN), true); }
+    if ($c = _carga_vigente($pdo, 'MAESTRA_MEDICAR')) { $st = $pdo->prepare('SELECT DISTINCT UPPER(plu_cadena) FROM ref_medicar WHERE carga_id = ?'); $st->execute([$c]); $medicar = array_fill_keys($st->fetchAll(PDO::FETCH_COLUMN), true); }
+    $filas = $pdo->query("SELECT p.id, p.codigo_producto_completo AS codigo, p.f120_id, p.cum, p.descripcion, p.laboratorio, p.estado, p.creado_en, p.ejecucion_id,
+                                 p.motivo_inactivo, p.inactivado_en, u.nombre AS creado_por_nombre, i.nombre AS inactivado_por_nombre
+                            FROM prod_producto p LEFT JOIN seg_usuario u ON u.id = p.creado_por LEFT JOIN seg_usuario i ON i.id = p.inactivado_por ORDER BY p.id DESC")->fetchAll();
+    foreach ($filas as &$f) { $k = mb_strtoupper((string) $f['codigo']); $f['en_siesa'] = isset($siesa[$k]); $f['en_medicar'] = isset($medicar[$k]); }
+    unset($f);
+    return $filas;
+}
+
+/**
+ * Inactiva (o reactiva) un producto creado (decisión del usuario, 2026-12-14: se conserva e inactiva, no se borra ni se libera el código:
+ * el código y el f120_id siguen usados y el producto corregido se crea con otro código). Motivo obligatorio al inactivar; queda en auditoría.
+ * Si ya está en SIESA o MEDICAR, se recuerda inactivarlo en la Maestra Tarifaria para que Inconsistencias lo pida allá.
+ */
+function cre_inactivar(PDO $pdo, int $id, bool $inactivar, string $motivo, int $usuarioId): array {
+    $st = $pdo->prepare('SELECT * FROM prod_producto WHERE id = ?'); $st->execute([$id]);
+    $p = $st->fetch();
+    if (!$p) throw new ErrorApi('Producto no encontrado.', 404);
+    $motivo = mb_substr(trim(preg_replace('/\s+/u', ' ', $motivo)), 0, 300);
+    if ($inactivar) {
+        if ($p['estado'] === 'INACTIVO') throw new ErrorApi('El producto ya está inactivo.', 409);
+        if ($motivo === '') throw new ErrorApi('Escriba el motivo de la inactivación.', 422);
+        $d = json_decode((string) $p['datos'], true);
+        if (!is_array($d)) $d = trim((string) $p['datos']) === '' ? [] : ['_datos_originales' => (string) $p['datos']]; // nunca se pierde lo que había
+        $d['_estado_antes_inactivar'] = $p['estado'];
+        $pdo->prepare("UPDATE prod_producto SET estado = 'INACTIVO', motivo_inactivo = ?, inactivado_por = ?, inactivado_en = ?, datos = ?, actualizado_en = ? WHERE id = ?")
+            ->execute([$motivo, $usuarioId, ahora(), json_encode($d, JSON_UNESCAPED_UNICODE), ahora(), $id]);
+    } else {
+        if ($p['estado'] !== 'INACTIVO') throw new ErrorApi('El producto no está inactivo.', 409);
+        $d = json_decode((string) $p['datos'], true);
+        $d = is_array($d) ? $d : [];
+        $antes = $d['_estado_antes_inactivar'] ?? 'PENDIENTE_ID_SIESA'; unset($d['_estado_antes_inactivar']);
+        // si lo que había no era JSON se guardó en _datos_originales: se devuelve tal cual
+        $datos = isset($d['_datos_originales']) && count($d) === 1 ? $d['_datos_originales'] : json_encode($d, JSON_UNESCAPED_UNICODE);
+        $pdo->prepare('UPDATE prod_producto SET estado = ?, motivo_inactivo = NULL, inactivado_por = NULL, inactivado_en = NULL, datos = ?, actualizado_en = ? WHERE id = ?')
+            ->execute([$antes, $datos, ahora(), $id]);
+    }
+    auditar($usuarioId, $inactivar ? 'PRODUCTO_INACTIVAR' : 'PRODUCTO_REACTIVAR', 'prod_producto', $id, ['estado' => $p['estado'], 'codigo' => $p['codigo_producto_completo']],
+        ['estado' => $inactivar ? 'INACTIVO' : 'reactivado', 'motivo' => $motivo ?: null]);
+    $fila = array_values(array_filter(cre_productos($pdo), fn($x) => (int) $x['id'] === $id))[0] ?? null;
+    return ['producto' => $fila, 'recordar_mt' => $inactivar && $fila && ($fila['en_siesa'] || $fila['en_medicar'])];
 }
 
 /** Ruta del ZIP de una creación (solo dentro de la carpeta de salidas). */

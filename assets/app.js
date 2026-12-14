@@ -32,7 +32,29 @@ function toast(msg, error = false) {
   toast.timer = setTimeout(() => (t.className = 'toast'), 3500);
 }
 
-async function api(accion, { metodo = 'GET', datos = null, params = {} } = {}) {
+/**
+ * Indicador de carga (pedido del usuario, 2026-12-14): mientras haya consultas al servidor en curso se muestra una barra animada arriba
+ * (solo si tardan más de un instante, para que no parpadee).
+ */
+const carga = { pendientes: 0, timer: null, el: null };
+function cargaInicio() {
+  carga.pendientes++;
+  if (carga.pendientes === 1) carga.timer = setTimeout(() => {
+    if (!carga.el) { carga.el = h('div', { class: 'carga-global', role: 'progressbar', 'aria-label': 'Cargando' }, h('span', { class: 'carga-barra' })); document.body.append(carga.el); }
+    carga.el.hidden = false;
+  }, 250);
+}
+function cargaFin() {
+  carga.pendientes = Math.max(0, carga.pendientes - 1);
+  if (!carga.pendientes) { clearTimeout(carga.timer); if (carga.el) carga.el.hidden = true; }
+}
+
+async function api(accion, opciones = {}) {
+  cargaInicio();
+  try { return await apiPeticion(accion, opciones); } finally { cargaFin(); }
+}
+
+async function apiPeticion(accion, { metodo = 'GET', datos = null, params = {} } = {}) {
   const qs = new URLSearchParams({ accion, ...params });
   const opts = { method: metodo, credentials: 'same-origin', headers: {} };
   if (metodo === 'POST') {
@@ -506,8 +528,10 @@ function navegar() {
   $('#subtitulo').textContent = pag.sub || '';
   $('#menu').classList.remove('abierto');
   const cont = $('#pagina');
-  cont.replaceChildren();
-  Promise.resolve(pag.render(cont)).then(ajustarAltoTablas).catch((e) => cont.append(h('p', { class: 'error' }, e.message)));
+  // (2026-12-14) mientras la página trae sus datos se muestra «Cargando…» en lugar de quedar en blanco
+  const espera = h('div', { class: 'cargando-pagina', role: 'status' }, h('span', { class: 'girador', 'aria-hidden': 'true' }), h('span', {}, `Cargando ${pag.titulo}…`));
+  cont.replaceChildren(espera);
+  Promise.resolve(pag.render(cont)).then(ajustarAltoTablas).catch((e) => cont.append(h('p', { class: 'error' }, e.message))).finally(() => espera.remove());
   cont.focus();
 }
 
@@ -521,6 +545,8 @@ async function pInicio(c) {
     matraz: '<path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.8 3h10.4a2 2 0 0 0 1.8-3l-5-9V3"/><path d="M7.5 15h9"/>',
     edificio: '<rect x="4" y="3" width="16" height="18" rx="1"/><path d="M8 7h2M14 7h2M8 11h2M14 11h2M8 15h2M14 15h2M10 21v-3h4v3"/>',
     capsula: '<rect x="2.5" y="8.5" width="19" height="7" rx="3.5" transform="rotate(-45 12 12)"/><path d="M8.5 8.5l7 7"/>',
+    escudo: '<path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/>',
+    alerta: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/>',
   };
   const kpi = (ic, tono, valor, etq, pie, href) => h(href ? 'a' : 'div', { class: `tarjeta kpi2 ${tono}`, href },
     h('span', { class: 'kpi-icono' }, svg(IK[ic])), h('div', {}, h('div', { class: 'valor' }, miles(valor)), h('div', { class: 'etq' }, etq), pie ? h('div', { class: 'kpi-pie' }, pie) : null));
@@ -531,7 +557,8 @@ async function pInicio(c) {
     kpi('reloj', 't-verde', pc.total, 'Productos pendientes por crear', pc.total ? `${miles(pc.aptos)} listos · ${miles(pc.error)} con error` : 'Ninguno pendiente', puede('PRODUCTO.CREAR') ? '#crear' : null),
     kpi('matraz', 't-morado', r.catalogos.molecula, 'Moléculas (COD GEN)', mes(cm.molecula), '#catalogos'),
     kpi('edificio', 't-naranja', r.catalogos.laboratorio, 'Laboratorios', mes(cm.laboratorio), '#catalogos'),
-    kpi('capsula', 't-azul', r.catalogos.presentacion, 'Presentaciones', mes(cm.presentacion), '#catalogos')));
+    kpi('capsula', 't-azul', r.catalogos.presentacion, 'Presentaciones', mes(cm.presentacion), '#catalogos'),
+    ...alertasClasificacion(r.clasificacion, kpi, () => { c.replaceChildren(); pInicio(c); })));
 
   // Acciones rápidas (solo las que el perfil puede usar)
   const acciones = [['bases', 'Actualizar bases', '#bases', 'BASE.ACTUALIZAR'], ['crear', 'Crear producto', '#crear', 'PRODUCTO.CREAR'],
@@ -558,6 +585,41 @@ async function pInicio(c) {
       h('a', { class: 'btn sec chico derecha', href: '#bases' }, 'Ir a Bases de referencia →')),
     tablaBases(r.bases));
   c.append(h('div', { class: 'tablero' }, tarjetaBases, h('div', { class: 'tablero-lado' }, tarjetaAcciones, tarjetaActividad)));
+}
+
+/**
+ * Alertas de la clasificación técnica del COD GEN en el Inicio (pedido del usuario, 2026-12-11), con el mismo estilo de los indicadores:
+ * pendientes del químico farmacéutico (abre sus aprobaciones) y COD GEN con el riesgo DM o la gestión Bodega / SAF en blanco (descarga la
+ * planilla solo con esos, para completarla y cargarla en Catálogos → COD GEN).
+ */
+function alertasClasificacion(cl, kpi, recargar) {
+  if (!cl) return [];
+  const tarjetas = [];
+  const aprueba = puede('CLASIFICACION.APROBAR');
+  const pend = kpi('escudo', cl.pendientes ? 't-naranja' : 't-verde', cl.pendientes, 'Pendientes del químico farmacéutico',
+    cl.pendientes ? (aprueba ? 'Clic para revisar y aprobar' : 'Clasificación técnica por aprobar') + (cl.rechazadas ? ` · ${miles(cl.rechazadas)} rechazadas` : '')
+      : cl.rechazadas ? `${miles(cl.rechazadas)} rechazadas por corregir` : 'Ninguna por aprobar', null);
+  if (aprueba && cl.pendientes) {
+    pend.classList.add('kpi-clic'); pend.tabIndex = 0; pend.title = 'Abrir las aprobaciones de la clasificación técnica';
+    const abrir = () => panelAprobaciones(recargar, 'CLASIF_TECNICA');
+    pend.addEventListener('click', abrir); pend.addEventListener('keydown', (e) => { if (e.key === 'Enter') abrir(); });
+  }
+  tarjetas.push(pend);
+  const partes = [cl.insumos ? `${miles(cl.insumos)} insumos` : null, cl.medicamentos ? `${miles(cl.medicamentos)} medic.` : null,
+    cl.sin_tipo ? `${miles(cl.sin_tipo)} sin tipo` : null].filter(Boolean);
+  const descarga = puede('CATALOGO.EDITAR') || aprueba;
+  const sin = kpi('alerta', cl.insumos ? 't-naranja' : cl.sin_clasificacion ? 't-morado' : 't-verde', cl.sin_clasificacion, 'COD GEN sin clasificación (riesgo DM / gestión)',
+    cl.sin_clasificacion ? partes.join(' · ') : 'Todos clasificados', null);
+  // detalle completo al pasar el mouse
+  sin.title = cl.sin_clasificacion ? `${miles(cl.insumos)} insumos (799) sin riesgo DM o gestión: obligatorios · ${miles(cl.medicamentos)} medicamentos (714) sin gestión · `
+    + `${miles(cl.sin_tipo)} COD GEN sin tipo 714 / 799${descarga ? '. Clic para descargar la planilla solo con estos, completarla y cargarla en Catálogos → COD GEN.' : ''}` : '';
+  if (descarga && cl.sin_clasificacion) {
+    sin.classList.add('kpi-clic'); sin.tabIndex = 0;
+    const bajar = () => { window.location.href = 'api.php?accion=catalogo_plantilla&tipo=molecula&solo=sin_clasificacion'; };
+    sin.addEventListener('click', bajar); sin.addEventListener('keydown', (e) => { if (e.key === 'Enter') bajar(); });
+  }
+  tarjetas.push(sin);
+  return tarjetas;
 }
 
 /** Chips de configuración y estado de una base externa. */
@@ -604,6 +666,7 @@ const tamano = (b) => (b == null ? '—' : b > 1048576 ? `${(b / 1048576).toFixe
 
 /** Sube un archivo con barra de progreso (XMLHttpRequest permite medir el avance). */
 function subirArchivo(accion, campos, archivo, alAvanzar) {
+  cargaInicio();
   return new Promise((resolver, rechazar) => {
     const fd = new FormData();
     for (const [k, v] of Object.entries(campos)) fd.append(k, v);
@@ -618,7 +681,7 @@ function subirArchivo(accion, campos, archivo, alAvanzar) {
     };
     xhr.onerror = () => rechazar(new Error('No se pudo conectar con el servidor.'));
     xhr.send(fd);
-  });
+  }).finally(cargaFin);
 }
 
 /** Datos leídos de una base, con filtros por columna en el encabezado (servidor). */
@@ -840,7 +903,8 @@ async function pBases(c) {
 // ------------------------------------------------------------------ Solicitudes de creación (fase 5)
 const SOL_ESTADOS = { VALIDADO: 'ok', 'CON ALERTA': 'alerta', ERROR: 'error', 'SIN VALIDAR': 'gris' };
 const SOL_TIPOS_APROBACION = { MOLECULA: 'Crear COD GEN (molécula)', LABORATORIO: 'Crear laboratorio', PRESENTACION: 'Crear presentación',
-  ASIGNAR_POS: 'Asignar POS / NO POS (COD GEN en ASIGNAR)', INCLUIR_NT: 'Incluir en la Maestra Tarifaria' };
+  ASIGNAR_POS: 'Asignar POS / NO POS (COD GEN en ASIGNAR)', INCLUIR_NT: 'Incluir en la Maestra Tarifaria',
+  CLASIF_TECNICA: 'Clasificación técnica (riesgo DM / gestión Bodega o SAF)' };
 
 /**
  * Crear productos: solicitudes (grupos de productos que se capturan y validan juntos; el lote de SIESA es PH001
@@ -974,6 +1038,11 @@ async function productosPorCrear(c) {
           motivo, p.resultados.length > 1 ? h('span', { class: 'nota' }, ` +${p.resultados.length - 1} más`) : null) : null),
       // columnas angostas (la tabla cabe sin barra horizontal): lo que no cabe se corta con «…» y se ve al pasar el mouse
       ...[p.cum, p.laboratorio, k.presentacion, p.codigo_producto_completo, (k.subplanes || []).join(' + ')].map((v) => h('td', { title: v ?? '' }, v ?? '')),
+      // precio de creación (pedido del usuario, 2026-11-26): uno solo, el mismo en SIESA y en MEDICAR; * = propuesto (espera la aprobación)
+      (() => { const pc = preciosCreacion(p);
+        const txt = pc.siesa == null ? '' : pesos(pc.siesa) + (pc.propuesto ? ' *' : '');
+        return h('td', { class: 'num', title: pc.siesa == null ? 'Sin precio: no tiene línea en la Maestra Tarifaria ni precio propuesto'
+          : `Precio de creación en SIESA y en MEDICAR (${pc.subplanes.map((x) => x.subplan).join(' + ')})${pc.propuesto ? ': propuesto, pendiente de la aprobación del Administrador' : ''}` }, txt); })(),
       h('td', {}, h('div', { class: 'acciones-fila' },
         h('button', { type: 'button', class: 'btn-icono', title: 'Ver detalle', 'aria-label': 'Ver detalle', onclick: () => detalleProducto(p, editable ? { editar: () => productoSolicitud(id, p, listas, recargar), quitar: () => quitar(p) } : null) }, svgIcono('ojo')),
         editable ? h('details', { class: 'menu-exportar' }, h('summary', { class: 'btn-icono', title: 'Más acciones', 'aria-label': 'Más acciones' }, svgIcono('puntos')),
@@ -983,10 +1052,72 @@ async function productosPorCrear(c) {
   });
   if (editable) resumenEstados.append(h('span', { class: 'espacio' }), btnQuitarSel);
   const zona = h('div', { class: `tarjeta tabla-crear${editable ? ' con-check' : ''}` }, resumenEstados);
-  tabla = tablaConFiltros([...(editable ? [casillaTodos] : []), 'Estado', 'COD AUF', 'Descripción', 'CUM', 'Laboratorio', 'Presentación', 'Código producto', 'Subplanes', 'Acciones'],
-    filas, { sinFiltro: editable ? [0, 9] : [8], clave: editable ? 'productos-por-crear-v4' : 'productos-por-crear-v3' });
+  tabla = tablaConFiltros([...(editable ? [casillaTodos] : []), 'Estado', 'COD AUF', 'Descripción', 'CUM', 'Laboratorio', 'Presentación', 'Código producto', 'Subplanes', 'Precio', 'Acciones'],
+    filas, { sinFiltro: editable ? [0, 10] : [9], clave: editable ? 'productos-por-crear-v5' : 'productos-por-crear-v4' });
   zona.append(tabla);
   c.append(zona);
+}
+
+/**
+ * Precio de creación (pedido del usuario, 2026-11-26): un solo precio, el mismo que va a SIESA (lista L01) y a todos los subplanes de MEDICAR
+ * (lib/creacion.php). Es el ¿PRECIO CORRECTO - M? de la línea principal (EVENTO; si no, la primera). Si esa línea aún espera la aprobación del
+ * Administrador, el M que tendrá con el precio que eligió quien crea (propuesto). Lo calcula la validación (calculado.precio_creacion).
+ */
+function preciosCreacion(p) {
+  const k = p.calculado || {};
+  const lineas = k.lineas || {};
+  const props = k.lineas_propuestas || {};
+  const vista = (c) => (c === 'EVENTO SAS' ? 'EVENTO' : c);
+  let precio = k.precio_creacion;
+  let principal = k.precio_creacion_subplan ?? null;
+  let propuesto = !!k.precio_creacion_propuesto;
+  // aprobado: el Administrador ya aprobó el precio y falta que el contrato incluya el producto (2026-11-26). Validado antes de este
+  // cambio (sin el dato): aprobado si tiene la aprobación INCLUIR_NT aprobada y ninguna pendiente
+  let aprobado = !!k.precio_creacion_aprobado;
+  if (k.precio_creacion_aprobado === undefined && propuesto) {
+    const ap = (p.aprobaciones || []).filter((a) => a.tipo === 'INCLUIR_NT');
+    if (ap.some((a) => a.estado === 'APROBADA') && !ap.some((a) => a.estado === 'PENDIENTE')) { aprobado = true; propuesto = false; }
+  }
+  if (precio === undefined) { // validado antes del 2026-11-26 (sin revalidar): el M de la línea principal, como se creaba
+    const e = Object.entries(lineas);
+    principal = (e.find(([, x]) => x.contrato === 'EVENTO') || e[0] || [])[0] ?? null;
+    precio = principal ? (k.precio_m ?? k.precio ?? null) : null;
+    propuesto = false;
+  }
+  precio = precio ?? null;
+  const subplanes = (k.subplanes || []).map((sp) => {
+    const x = lineas[sp] || props[sp];
+    return { subplan: sp, contrato: x ? vista(x.contrato) : null, cod_mutual: x?.cod_mutual ?? null, precio, propuesto, aprobado,
+      m_linea: x?.precio_m ?? null, origen: lineas[sp] ? 'MT' : props[sp] ? 'PROPUESTO' : 'MEDICAR', siesa: sp === principal };
+  });
+  return { siesa: precio, propuesto, aprobado, subplanes };
+}
+
+/** Celda de precio de creación: el precio único, «SIESA» en la línea de donde sale y «Propuesto» si esa línea espera la aprobación. */
+function celdaPrecioCreacion(x) {
+  const titulo = x.propuesto
+    ? 'Precio M que tendrá la línea con el precio que eligió quien crea; queda en firme cuando el Administrador lo apruebe'
+    : x.aprobado ? 'Precio aprobado por el Administrador: la línea entra a la Maestra Tarifaria con este precio cuando el contrato incluya el producto'
+      : 'Precio único de creación: el ¿PRECIO CORRECTO - M? de la línea principal en la Maestra Tarifaria';
+  const distinto = x.m_linea != null && x.precio != null && Math.round(x.m_linea) !== Math.round(x.precio);
+  return h('td', { class: 'num', title: titulo }, h('strong', {}, x.precio == null ? '—' : pesos(x.precio)),
+    x.propuesto && x.siesa ? h('span', { class: 'chip-estado e-alerta chip-siesa', title: titulo }, 'Propuesto') : null,
+    x.aprobado && x.siesa ? h('span', { class: 'chip-estado e-ok chip-siesa', title: titulo }, 'Aprobado') : null,
+    x.siesa ? h('span', { class: 'chip-estado e-info chip-siesa', title: 'De esta línea sale el precio de creación' }, 'Origen') : null,
+    distinto ? h('div', { class: 'nota', title: 'Inconsistencias MEDICAR compara cada subplán con el M de su propia línea' }, `M de su línea: ${pesos(x.m_linea)}`) : null);
+}
+
+/** Tabla del precio de creación por subplán (detalle y validación del producto). */
+function tablaPreciosCreacion(p, conLinea = true) {
+  const pc = preciosCreacion(p);
+  return h('div', {},
+    h('table', { class: 'tablita tabla-precios' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Subplán (MEDICAR)'), conLinea ? h('th', {}, 'Contrato') : null, conLinea ? h('th', {}, 'ID MUTUAL') : null, h('th', { class: 'num' }, 'Precio de creación (con IVA)'))),
+      h('tbody', {}, ...pc.subplanes.map((x) => h('tr', {}, h('td', {}, h('strong', {}, x.subplan)),
+        conLinea ? h('td', {}, x.contrato ?? 'Solo MEDICAR') : null, conLinea ? h('td', {}, x.cod_mutual ?? '') : null, celdaPrecioCreacion(x))))),
+    h('p', { class: 'nota', style: 'margin:6px 0 0' }, `SIESA (lista L01) y MEDICAR se crean con el mismo precio: ${pesos(pc.siesa)}.`,
+      pc.propuesto ? ' Es propuesto: queda en firme cuando el Administrador lo apruebe.'
+        : pc.aprobado ? ' Aprobado por el Administrador: entra a la Maestra Tarifaria con este precio cuando el contrato incluya el producto.' : ''));
 }
 
 /** Detalle de un producto por crear: datos, subplanes con su precio, validaciones con qué hacer y aprobaciones. */
@@ -998,13 +1129,11 @@ function detalleProducto(p, acciones) {
   const dato = (t, v, clase = '') => h('div', { class: `dato ${clase}`.trim() }, h('span', {}, t), h('strong', {}, v || '—'));
   const seccion = (n, titulo, ...hijos) => h('section', { class: 'seccion-form' }, h('h3', {}, h('span', { class: 'sec-num' }, String(n)), titulo), ...hijos);
   const rejilla = (...hijos) => h('div', { class: 'rejilla-form' }, ...hijos);
-  const lineas = Object.entries(k.lineas || {});
+  const pc = preciosCreacion(p);
   const pendientes = (p.aprobaciones || []).filter((a) => a.estado === 'PENDIENTE');
   const est = p.resultado || 'SIN VALIDAR';
   const EST = { VALIDADO: ['ok', 'ok', 'Listo para crear'], 'CON ALERTA': ['alerta', 'alerta', 'Listo, con advertencias'], ERROR: ['error', 'error', 'Con errores: no se crea'], 'SIN VALIDAR': ['gris', 'pendiente', 'Sin validar'] }[est]
     || ['gris', 'pendiente', est];
-  // línea cuyo precio va a SIESA (lista L01): la EVENTO; si no tiene, la primera
-  const principal = (lineas.find(([, x]) => x.contrato === 'EVENTO') || lineas[0] || [])[0];
   const encabezado = h('div', { class: 'form-encabezado' },
     h('div', {},
       h('h2', {}, k.descripcion_generica || p.codigo_generico_audifarma),
@@ -1013,13 +1142,8 @@ function detalleProducto(p, acciones) {
         p.codigo_producto_completo ? h('span', { class: 'pill-codigo', title: 'Código de producto' }, p.codigo_producto_completo) : null,
         ...(k.subplanes || []).map((x) => h('span', { class: 'chip-estado e-info' }, x)))),
     h('button', { type: 'button', class: 'btn-icono cerrar-x', 'aria-label': 'Cerrar', onclick: () => dlg.close() }, '✕'));
-  const precios = lineas.length
-    ? h('table', { class: 'tablita tabla-precios' },
-      h('thead', {}, h('tr', {}, h('th', {}, 'Subplán'), h('th', {}, 'Contrato'), h('th', {}, 'ID MUTUAL'), h('th', { class: 'num' }, 'Precio M'))),
-      h('tbody', {}, ...lineas.map(([sp, x]) => h('tr', {},
-        h('td', {}, h('strong', {}, sp)), h('td', {}, x.contrato === 'EVENTO SAS' ? 'EVENTO' : (x.contrato ?? '')), h('td', {}, x.cod_mutual ?? ''),
-        h('td', { class: 'num' }, h('strong', {}, x.precio_m == null ? '—' : pesos(x.precio_m)), sp === principal ? h('span', { class: 'chip-estado e-info chip-siesa', title: 'Este es el precio que va a SIESA (lista L01)' }, 'SIESA') : null)))))
-    : h('div', { class: 'info-azul' }, svgIcono('pendiente'), h('span', {}, (k.subplanes || []).length ? `Subplán ${(k.subplanes || []).join(' + ')}: sin línea en la Maestra Tarifaria con precio.` : 'Sin subplán asignado.'));
+  const precios = pc.siesa != null ? tablaPreciosCreacion(p)
+    : h('div', { class: 'info-azul' }, svgIcono('pendiente'), h('span', {}, (k.subplanes || []).length ? `Subplán ${(k.subplanes || []).join(' + ')}: sin línea en la Maestra Tarifaria ni precio propuesto.` : 'Sin subplán asignado.'));
   const validaciones = p.resultados.length
     ? h('div', { class: 'lista-val' }, ...p.resultados.map((x) => h('div', { class: `val-item ${x.severidad === 'ERROR' ? 'v-error' : 'v-alerta'}` },
       h('div', { class: 'val-cab' }, svgIcono(x.severidad === 'ERROR' ? 'error' : 'alerta'), h('strong', {}, `${x.regla_codigo} · ${x.severidad === 'ERROR' ? 'Error' : 'Advertencia'}`),
@@ -1105,7 +1229,8 @@ function seccionPrecioNT(previo) {
     let sug;
     try { sug = await api('nt_sugerencia', { params: { cod_auf: auf, cum_facturar: cum, cod_mutual: idm || '' } }); } catch { ocultar(); return; }
     const fuera = sug.fuera_de_contrato || {};
-    const faltan = (sug.contratos || []).filter((k) => !sug.lineas_existentes.includes(k) && !fuera[k]);
+    // (2026-11-26) también las líneas que aún no están en el contrato: el precio se aprueba antes de enviarlo a incluir en el contrato
+    const faltan = (sug.contratos || []).filter((k) => !sug.lineas_existentes.includes(k));
     if (!faltan.length) { ocultar(); return; }
     caja.hidden = false;
     const reg = sug.regulado;
@@ -1113,67 +1238,80 @@ function seccionPrecioNT(previo) {
     const ctr = sug.contrato_evento[tipo] || Object.values(sug.contrato_evento)[0] || null;
     const tope = (v) => (reg != null && v * (1 + iva) > reg ? reg / (1 + iva) : v);
     const prev = previo?.lineas || {};
+    // (2026-11-26) el precio de venta sin IVA sale de la calculadora (compra + margen); con él se calcula el precio con IVA y se valida
+    // contra las reglas de precio: no superar el precio del contrato / la tarifa del Listado Cápita ni el precio regulado.
     const filas = faltan.map((k) => {
-      const b = k === 'CAPITA'
-        ? (sug.tarifa_capita != null ? { pv: tope(sug.tarifa_capita / (1 + iva)), origen: 'LISTADO CAPITA', regla: `Tarifa del Listado Cápita ${pesos(sug.tarifa_capita)} (con IVA)` } : null)
-        : (ctr ? { pv: tope(ctr.valor / (1 + iva)), origen: 'CONTRATO', regla: `Precio del Contrato Evento ${pesos(ctr.valor)} (con IVA)` } : null);
-      const est = prev[k] ? { ...prev[k] } : { precio_venta: b ? r2(b.pv) : null, origen: b?.origen || 'MANUAL', regla: b?.regla || '' };
-      const inp = h('input', { type: 'number', step: '0.01', min: '0', style: 'width:140px' });
-      inp.value = est.precio_venta ?? '';
-      const origen = h('span', { class: 'nota' }, est.regla || '');
-      const maximo = k === 'CAPITA' ? sug.tarifa_capita : (ctr ? Number(ctr.valor) : null); // con IVA
-      const aviso = h('div', { class: 'error' });
-      const revisar = () => {
-        const fin = Number(inp.value) * (1 + iva);
-        aviso.textContent = inp.value === '' ? 'Digite el precio de venta'
-          : maximo != null && fin > maximo + 0.5 ? `Con IVA (${pesos(fin)}) supera ${k === 'CAPITA' ? 'la tarifa del Listado Cápita' : 'el precio del contrato'} (${pesos(maximo)})`
-            : reg != null && fin > reg + 0.5 ? `Con IVA (${pesos(fin)}) supera el precio regulado (${pesos(reg)})` : '';
+      const esCapita = k === 'CAPITA';
+      const maximo = esCapita ? sug.tarifa_capita : (ctr ? Number(ctr.valor) : null); // con IVA
+      const est = prev[k] ? { ...prev[k] } : { precio_venta: null, origen: 'CALCULADORA', regla: '' };
+      if (esCapita && sug.tarifa_capita != null) Object.assign(est, { precio_venta: r2(tope(sug.tarifa_capita / (1 + iva))), origen: 'LISTADO CAPITA', regla: `Tarifa del Listado Cápita ${pesos(sug.tarifa_capita)} (con IVA)` });
+      // opción A (2026-12-11): el COD MUTUAL ya tiene precio M en la Maestra Tarifaria: la línea se crea con ese precio, sin calculadora
+      // (si ese M supera el regulado, se usa la calculadora: la regla del regulado deja a la línea con su propio precio)
+      const mG = esCapita ? null : (sug.m_grupo || {})[k] ?? null;
+      const fijo = mG != null && !(reg != null && mG > Math.floor(reg));
+      if (!fijo && est.origen === 'PRECIO M') Object.assign(est, { precio_venta: null, origen: 'CALCULADORA', regla: '' }); // el M ya no aplica
+      if (fijo) {
+        for (const c of ['precio_compra', 'porcentaje']) delete est[c];
+        Object.assign(est, { precio_venta: r2(mG / (1 + iva)), origen: 'PRECIO M', regla: `Precio M del COD MUTUAL ${idm || sug.cod_mutual} en la Maestra Tarifaria: ${pesos(mG)} con IVA` });
+      }
+      const sinIva = h('strong', {}); const conIva = h('strong', {}); const regla = h('div', {}); const origen = h('span', { class: 'nota' });
+      const pintar = () => {
+        const pv = est.precio_venta === null || est.precio_venta === '' ? null : Number(est.precio_venta);
+        sinIva.textContent = pv == null ? '—' : pesos(pv);
+        const fin = pv == null ? null : Math.round(pv * (1 + iva));
+        conIva.textContent = fin == null ? '—' : pesos(fin);
+        origen.textContent = est.regla || '';
+        const errores = [];
+        if (pv == null) errores.push(esCapita ? 'Sin tarifa en el Listado Cápita' : 'Digite el precio de compra y el margen en la calculadora');
+        else {
+          if (pv <= 1) errores.push('El precio debe ser mayor a 1');
+          if (maximo != null && fin > maximo + 0.5) errores.push(`Supera ${esCapita ? 'la tarifa del Listado Cápita' : 'el precio del contrato'} (${pesos(maximo)})`);
+          if (reg != null && fin > reg + 0.5) errores.push(`Supera el precio regulado (${pesos(reg)})`);
+        }
+        regla.replaceChildren(errores.length ? h('span', { class: 'error' }, errores.join(' · '))
+          : h('span', { class: 'ok-txt' }, `✓ Cumple${maximo != null ? ` · contrato ${pesos(maximo)}` : ''}${reg != null ? ` · regulado ${pesos(reg)}` : ' · no regulado'}`));
       };
-      inp.addEventListener('input', () => {
-        Object.assign(est, { precio_venta: inp.value, origen: 'MANUAL', regla: 'Digitado por quien crea' }); delete est.precio_compra; delete est.porcentaje;
-        origen.textContent = est.regla; revisar();
-      });
-      revisar();
-      return { k, est, inp, origen, revisar, fila: h('tr', {}, h('td', {}, chip(lineaNT(k), 'info')), h('td', {}, inp, aviso), h('td', {}, origen)) };
+      pintar();
+      return { k, est, pintar, fijo, mG, fila: h('tr', {}, h('td', {}, chip(lineaNT(k), 'info')), h('td', { class: 'num' }, sinIva), h('td', { class: 'num' }, conIva), h('td', {}, regla, origen)) };
     });
-    // calculadora de precio de venta: precio de compra + margen (el % por defecto es el parámetro del aplicativo)
+    // calculadora de precio de venta: precio de compra + margen (el % por defecto es el parámetro del aplicativo); se aplica sola a las líneas
+    // EVENTO / EVENTO SAS (la CAPITA lleva la tarifa del Listado Cápita)
     const compra = h('input', { type: 'number', step: '0.01', min: '0', placeholder: 'ej. 10000', style: 'width:130px' });
     const pct = h('input', { type: 'number', step: '0.1', style: 'width:80px' });
     pct.value = sug.porcentaje;
     const resultado = h('strong', {});
-    const conCalc = filas.filter((x) => x.k !== 'CAPITA'); // CAPITA va con la tarifa del Listado Cápita
-    const usar = h('button', { type: 'button', class: 'btn sec chico', disabled: true }, 'Usar este precio');
-    let calc = null;
+    const conCalc = filas.filter((x) => x.k !== 'CAPITA' && !x.fijo);
+    const fijos = filas.filter((x) => x.fijo);
     const calcular = () => {
       const pc = Number(compra.value); const p = Number(pct.value || 0);
-      if (!pc) { calc = null; resultado.textContent = ''; usar.disabled = true; return; }
-      calc = { pv: r2(pc * (1 + p / 100)), pc, p };
-      resultado.textContent = `= ${pesos(calc.pv)} sin IVA${iva ? ` (${pesos(calc.pv * (1 + iva))} con IVA)` : ''}`;
-      usar.disabled = !conCalc.length;
-    };
-    compra.addEventListener('input', calcular); pct.addEventListener('input', calcular);
-    usar.onclick = () => {
-      if (!calc) return;
+      const pv = pc ? r2(pc * (1 + p / 100)) : null;
+      resultado.textContent = pv == null ? '' : `= ${pesos(pv)} sin IVA · ${pesos(Math.round(pv * (1 + iva)))} con IVA (${Math.round(iva * 100)} %)`;
       conCalc.forEach((x) => {
-        Object.assign(x.est, { precio_venta: calc.pv, origen: 'CALCULADORA', regla: `Calculadora: compra ${pesos(calc.pc)} + ${calc.p} % = ${pesos(calc.pv)}`, precio_compra: calc.pc, porcentaje: calc.p });
-        x.inp.value = calc.pv; x.origen.textContent = x.est.regla; x.revisar();
+        Object.assign(x.est, pv == null ? { precio_venta: null, origen: 'CALCULADORA', regla: '' }
+          : { precio_venta: pv, origen: 'CALCULADORA', regla: `Calculadora: compra ${pesos(pc)} + ${p} % = ${pesos(pv)}`, precio_compra: pc, porcentaje: p });
+        if (pv == null) { delete x.est.precio_compra; delete x.est.porcentaje; }
+        x.pintar();
       });
     };
-    const conPrevio = Object.values(prev).find((x) => x.precio_compra);
+    compra.addEventListener('input', calcular); pct.addEventListener('input', calcular);
+    const conPrevio = conCalc.map((x) => prev[x.k]).find((x) => x?.precio_compra);
     if (conPrevio) { compra.value = conPrevio.precio_compra; pct.value = conPrevio.porcentaje ?? pct.value; calcular(); }
     const dato = (t, v) => h('div', { class: 'dato' }, h('span', {}, t), h('strong', {}, v));
-    caja.replaceChildren(h('h3', {}, h('span', { class: 'sec-num' }, '5'), 'Precio para la Maestra Tarifaria'),
-      h('p', { class: 'nota' }, `El producto ya está en el contrato pero aún no en la Maestra Tarifaria (${faltan.map(lineaNT).join(', ')}). `
-        + 'Proponga el precio de venta: el Administrador lo revisa y aprueba la inclusión (no lo vuelve a digitar).'),
+    caja.replaceChildren(...[h('h3', {}, h('span', { class: 'sec-num' }, '5'), 'Precio para la Maestra Tarifaria'),
+      h('p', { class: 'nota' }, `Aún no está en la Maestra Tarifaria (${faltan.map(lineaNT).join(', ')}). `
+        + (conCalc.length ? 'Calcule el precio de venta con la calculadora: el Administrador lo revisa y lo aprueba (no lo vuelve a digitar).'
+          : 'El Administrador revisa y aprueba el precio.')),
+      fijos.length ? h('div', { class: 'info-azul' }, svgIcono('ok'), h('span', {}, `Este COD MUTUAL (${idm || sug.cod_mutual}) ya tiene precio M ${pesos(fijos[0].mG)} en la Maestra Tarifaria: `
+        + `el producto se crea con ese precio en ${fijos.map((x) => lineaNT(x.k)).join(', ')}, SIESA y MEDICAR. No se usa la calculadora.`)) : null,
       h('div', { class: 'datos-rejilla' },
         dato('Contrato Evento (con IVA)', ctr ? pesos(ctr.valor) : '—'), dato('Tarifa Listado Cápita (con IVA)', sug.tarifa_capita != null ? pesos(sug.tarifa_capita) : '—'),
         dato('Precio regulado (tope con IVA)', reg != null ? pesos(reg) : 'No regulado'), dato('ID MUTUAL', idm || sug.cod_mutual || '—')),
-      h('div', { class: 'nt-calc' }, h('strong', {}, 'Calculadora de precio de venta:'), 'Precio de compra', compra, '+ margen', pct, '%', resultado, usar,
-        h('span', { class: 'nota', style: 'width:100%' }, 'Ejemplo: compra $ 10.000 + margen 20 % = precio de venta $ 12.000 (sin IVA). «Usar este precio» lo pone en las líneas EVENTO; '
-          + 'la línea CAPITA lleva la tarifa del Listado Cápita. También puede digitar el precio de cada línea.')),
-      h('table', { class: 'nt-tabla-lineas' }, h('thead', {}, h('tr', {}, h('th', {}, 'Línea'), h('th', {}, 'Precio de venta (sin IVA)'), h('th', {}, 'Cómo se calculó'))),
-        h('tbody', {}, ...filas.map((x) => x.fila))));
-    leer = () => ({ cod_mutual: idm || sug.cod_mutual || '', lineas: Object.fromEntries(filas.map((x) => [x.k, { ...x.est, precio_venta: x.inp.value }])) });
+      !conCalc.length ? null : h('div', { class: 'nt-calc' }, h('strong', {}, 'Calculadora de precio de venta:'), 'Precio de compra', compra, '+ margen', pct, '%', resultado,
+        h('span', { class: 'nota', style: 'width:100%' }, 'Ejemplo: compra $ 10.000 + margen 20 % = precio de venta $ 12.000 (sin IVA). '
+          + 'El resultado se aplica a las líneas EVENTO; la línea CAPITA lleva la tarifa del Listado Cápita.')),
+      h('table', { class: 'nt-tabla-lineas' }, h('thead', {}, h('tr', {}, h('th', {}, 'Línea'), h('th', { class: 'num' }, 'Precio de venta (sin IVA)'), h('th', { class: 'num' }, 'Precio final + IVA'), h('th', {}, 'Reglas de precio'))),
+        h('tbody', {}, ...filas.map((x) => x.fila)))].filter(Boolean)); // replaceChildren (nativo) escribiría «null»
+    leer = () => ({ cod_mutual: idm || sug.cod_mutual || '', lineas: Object.fromEntries(filas.map((x) => [x.k, { ...x.est }])) });
   };
   return { el: caja, actualizar, leer: () => leer() };
 }
@@ -1232,16 +1370,30 @@ function productoSolicitud(loteId, p, listas, alGuardar) {
     forma_farmaceutica: campo('m_forma_farmaceutica', 'Forma farmacéutica', { valor: prop.molecula?.forma_farmaceutica, sugerencias: listas.molecula.forma_farmaceutica }),
     grupo_farmacologico: campo('m_grupo_farmacologico', 'Grupo farmacológico', { valor: prop.molecula?.grupo_farmacologico, sugerencias: listas.molecula.grupo_farmacologico }),
     via_administracion: campo('m_via_administracion', 'Vía de administración', { valor: prop.molecula?.via_administracion, sugerencias: listas.molecula.via_administracion }),
-    pos_no_pos: campo('m_pos_no_pos', 'POS / NO POS', { opciones: opciones(['POS', 'NO POS']), valor: prop.molecula?.pos_no_pos }),
+    pos_no_pos: campo('m_pos_no_pos', 'POS / NO POS', { opciones: opciones([['POS', 'POS'], ['NO POS', 'NO POS'], ['POS Y NO POS', 'POS Y NO POS (excepción UPC)']]), valor: prop.molecula?.pos_no_pos }),
     cadena_frio: campo('m_cadena_frio', 'Cadena de frío', { opciones: opciones(listas.molecula.listas.cadena_frio), valor: prop.molecula?.cadena_frio }),
     clasificacion_entrega: campo('m_clasificacion_entrega', 'Clasificación de entrega', { opciones: opciones(listas.molecula.listas.clasificacion_entrega || []), valor: prop.molecula?.clasificacion_entrega }),
+    // (2026-12-11) el tipo 714 / 799 sale del TIPO DE MEDICAMENTO; en insumos (799) riesgo DM y gestión son obligatorios y los aprueba el químico farmacéutico
+    riesgo_dm: campo('m_riesgo_dm', 'Tipos de riesgos DM', { opciones: opciones(listas.molecula.listas.riesgo_dm || []), valor: prop.molecula?.riesgo_dm,
+      ayuda: 'Obligatorio en insumos. Lo aprueba el químico farmacéutico.' }),
+    gestion_bodega: campo('m_gestion_bodega', 'Gestión Bodega o SAF', { opciones: opciones(listas.molecula.listas.gestion_bodega || []), valor: prop.molecula?.gestion_bodega,
+      ayuda: 'Obligatorio en insumos. Lo aprueba el químico farmacéutico.' }),
   };
-  const asignar = campo('asignar_pos', 'Asignar POS / NO POS (lo aprueba el Administrador)', { opciones: opciones(['POS', 'NO POS']), valor: prop.asignar_pos });
+  const asignar = campo('asignar_pos', 'Asignar POS / NO POS (lo aprueba el Administrador)', { opciones: opciones([['POS', 'POS'], ['NO POS', 'NO POS'], ['POS Y NO POS', 'POS Y NO POS (excepción UPC)']]), valor: prop.asignar_pos });
   const unidadOrden = campo('unidad_orden', 'Unidad de orden de la presentación nueva (ej. CX30)', { valor: prop.presentacion?.unidad_orden });
   // (2026-11-11) lo nuevo se crea al validar, sin esperar; el Administrador lo aprueba y la creación (archivos) espera esa aprobación
   const secMolecula = h('fieldset', { hidden: true }, h('legend', {}, 'Molécula nueva (COD GEN): se crea al validar y el Administrador la aprueba'), ...Object.values(mol).map((x) => x.label),
     h('p', { class: 'nota ancho-total' }, 'El Código Medicar (COD_GEN_SIESA) es automático: se asigna el siguiente consecutivo libre al validar. Los archivos de cargue esperan la aprobación.'));
   const secAsignar = h('fieldset', { hidden: true }, h('legend', {}, 'COD GEN en «ASIGNAR»: se asigna al validar y el Administrador lo aprueba'), asignar.label);
+  // (2026-12-11) COD GEN que ya existe con el riesgo DM o la gestión en blanco (o rechazados): se diligencian aquí, quedan en el COD GEN y los
+  // aprueba el químico farmacéutico; el producto se crea cuando los apruebe. Obligatorios en insumos.
+  const clasif = {
+    riesgo_dm: campo('c_riesgo_dm', 'Tipos de riesgos DM', { opciones: opciones(listas.molecula.listas.riesgo_dm || []), valor: prop.clasif?.riesgo_dm }),
+    gestion_bodega: campo('c_gestion_bodega', 'Gestión Bodega o SAF', { opciones: opciones(listas.molecula.listas.gestion_bodega || []), valor: prop.clasif?.gestion_bodega }),
+  };
+  const notaClasif = h('p', { class: 'nota ancho-total' });
+  const secClasif = h('fieldset', { hidden: true }, h('legend', {}, 'Clasificación técnica del COD GEN: queda en el COD GEN y la aprueba el químico farmacéutico'),
+    clasif.riesgo_dm.label, clasif.gestion_bodega.label, notaClasif);
   const secPresentacion = h('fieldset', { hidden: true }, h('legend', {}, 'Presentación nueva: se crea al validar y el Administrador la aprueba'), unidadOrden.label);
   const precioNt = seccionPrecioNT(prop.nt || null);
   const actualizarPrecio = () => precioNt.actualizar({ cod_auf: f.codigo_generico_audifarma.el.value.trim(), cum: f.cum.el.value.trim(),
@@ -1292,6 +1444,16 @@ function productoSolicitud(loteId, p, listas, alGuardar) {
       const m = auto.molecula;
       secMolecula.hidden = !auf || !!m;
       secAsignar.hidden = !(m && String(m.pos_no_pos).toUpperCase() === 'ASIGNAR');
+      const rechazada = m?.clasif_aprobacion === 'RECHAZADO';
+      secClasif.hidden = !(m && (!m.riesgo_dm || !m.gestion_bodega || rechazada));
+      if (!secClasif.hidden) {
+        // lo que ya tiene el COD GEN (si el producto no traía su propia propuesta)
+        if (!prop.clasif?.riesgo_dm && m.riesgo_dm && !clasif.riesgo_dm.el.value) clasif.riesgo_dm.el.value = m.riesgo_dm;
+        if (!prop.clasif?.gestion_bodega && m.gestion_bodega && !clasif.gestion_bodega.el.value) clasif.gestion_bodega.el.value = m.gestion_bodega;
+        const insumo = String(f.tipo_medicamento.el.value).toUpperCase() !== 'MEDICAMENTOS' && !!f.tipo_medicamento.el.value || m.tipo_producto === '799';
+        notaClasif.textContent = rechazada ? 'El químico farmacéutico rechazó la clasificación de este COD GEN: corríjala y valide de nuevo.'
+          : insumo ? 'Es un insumo: el riesgo DM y la gestión son obligatorios.' : 'El COD GEN no tiene estos datos: puede diligenciarlos (en medicamentos son opcionales).';
+      }
       infoAuf.replaceChildren(!auf ? '' : m ? h('span', {}, chip('COD GEN', 'ok'), ` ${m.descripcion_general} · Cód. Medicar ${m.codigo_medicar || '—'} · ${m.pos_no_pos || ''}`)
         : h('span', { class: 'alerta-txt' }, 'No existe en COD GEN: diligencie la molécula abajo; se crea al validar y el Administrador la aprueba.'));
       const inv = auto.invima; const mu = auto.mutual;
@@ -1337,7 +1499,7 @@ function productoSolicitud(loteId, p, listas, alGuardar) {
   infoLab.className = 'info-azul'; infoLab.hidden = true;
   const vistaForm = h('div', { class: 'form-cuerpo' },
     seccion(1, 'Identificación del producto', f.codigo_generico_audifarma.label, f.cum.label, campoIdMutual, f.iva.label, f.tipo_medicamento.label, campoSubplanes, h('div', { class: 'ancho-total' }, infoAuf)),
-    secMolecula, secAsignar,
+    secMolecula, secAsignar, secClasif,
     seccion(2, 'INVIMA y códigos', f.registro_sanitario.label, f.estado_invima.label, f.fecha_reg_invima.label, f.codigo_cum_auxiliar.label, f.codigo_ium.label, f.codigo_atc.label,
       h('div', { class: 'ancho-doble' }, f.nombre_comercial.label), h('p', { class: 'nota ancho-total' }, 'Se llenan solos desde INVIMA y la Maestra Mutual por el CUM; puede corregirlos.')),
     seccion(3, 'Laboratorio y presentación', h('div', { class: 'ancho-doble' }, f.laboratorio.label, infoLab), f.presentacion_1.label, f.unidad_presentacion.label),
@@ -1379,7 +1541,9 @@ function productoSolicitud(loteId, p, listas, alGuardar) {
         h('div', { class: 'dato' }, h('span', {}, 'Descripción'), h('strong', {}, k.descripcion_generica || '—')),
         h('div', { class: 'dato' }, h('span', {}, 'ID MUTUAL'), h('strong', {}, k.cod_mutual || '—')),
         h('div', { class: 'dato' }, h('span', {}, 'Subplanes'), h('strong', {}, (k.subplanes || []).join(' + ') || '—')),
-        h('div', { class: 'dato' }, h('span', {}, 'Precio M (SIESA)'), h('strong', {}, k.precio_m == null ? '—' : miles(Math.round(k.precio_m))))),
+        h('div', { class: 'dato' }, h('span', {}, 'Precio SIESA'), h('strong', {}, preciosCreacion(x).siesa == null ? '—' : pesos(preciosCreacion(x).siesa)))),
+      // precio con que se crea en cada subplán de MEDICAR (pedido del usuario, 2026-11-26); el propuesto si la línea aún no está en la MT
+      preciosCreacion(x).siesa == null ? null : h('div', { style: 'margin:0 0 12px' }, tablaPreciosCreacion(x, false)),
       x.resultados.length ? h('ul', { class: 'lista-validaciones' }, ...x.resultados.map((r) => h('li', { class: r.severidad === 'ERROR' ? 'error' : 'alerta-txt' },
         h('strong', {}, `${r.regla_codigo} · ${r.severidad === 'ERROR' ? 'Error' : 'Advertencia'}`), ` ${r.campo ? r.campo + ' = ' : ''}${r.valor_encontrado ?? ''}`,
         r.accion ? h('div', {}, '→ ', r.accion) : null))) : h('p', { class: 'nota' }, 'Sin observaciones.')));
@@ -1400,6 +1564,7 @@ function productoSolicitud(loteId, p, listas, alGuardar) {
     const datos = { ...v, lote_id: loteId, id: idGuardado };
     if (!secMolecula.hidden) datos.molecula_nueva = Object.fromEntries(Object.entries(mol).map(([k, x]) => [k, x.el.value]));
     if (!secAsignar.hidden && asignar.el.value) datos.asignar_pos = asignar.el.value;
+    if (!secClasif.hidden && (clasif.riesgo_dm.el.value || clasif.gestion_bodega.el.value)) datos.clasif_cod_gen = { riesgo_dm: clasif.riesgo_dm.el.value, gestion_bodega: clasif.gestion_bodega.el.value };
     if (!secPresentacion.hidden) datos.presentacion_nueva = { unidad_orden: unidadOrden.el.value.trim().toUpperCase() };
     const pn = precioNt.leer();
     if (pn) datos.nt_propuesta = pn;
@@ -1481,15 +1646,45 @@ function cargarProductosExcel(alAplicar) {
 
 /** Creaciones realizadas: volver a descargar los 6 archivos de cada una. */
 async function historialCreaciones() {
-  const r = await api('cre_historial');
+  const [r, rp] = await Promise.all([api('cre_historial'), api('cre_productos')]);
   const dlg = $('#dialogo'); const form = $('#dialogo-form');
   dlg.onclose = null; dlg.oncancel = null;
   const filas = r.creaciones.map((x) => h('tr', {},
     h('td', {}, String(x.id)), h('td', {}, x.inicio.slice(0, 16)), h('td', {}, x.usuario ?? ''), h('td', { class: 'num' }, miles(x.creados)),
     h('td', {}, h('span', { class: 'nota' }, x.codigos ?? '')),
     h('td', {}, h('a', { class: 'btn sec chico', href: `api.php?accion=cre_descargar&id=${x.id}` }, '⬇ 6 archivos (ZIP)'))));
+  // (2026-12-14) productos creados uno por fila: un producto mal creado se inactiva con motivo (no se borra; el código y el f120_id siguen usados)
+  const reabrir = () => setTimeout(() => historialCreaciones(), 60);
+  const inactivar = (p) => dialogo({
+    titulo: `Inactivar el producto ${p.codigo}`,
+    texto: 'No se borra: queda inactivo con el motivo y en auditoría. El código y el f120_id siguen usados; el producto corregido se crea con otro código.'
+      + (p.en_siesa || p.en_medicar ? ` Ya está en ${[p.en_siesa ? 'SIESA' : null, p.en_medicar ? 'MEDICAR' : null].filter(Boolean).join(' y ')}: inactívelo también en la Maestra Tarifaria (su línea o PLU) para que Inconsistencias lo pida allá.` : ''),
+    campos: [{ nombre: 'motivo', etiqueta: 'Motivo de la inactivación', requerido: true }], aceptar: 'Inactivar',
+    alEnviar: async (v) => {
+      const x = await api('cre_inactivar', { metodo: 'POST', datos: { id: p.id, inactivar: true, motivo: v.motivo } });
+      toast(`Producto ${p.codigo} inactivado.${x.recordar_mt ? ' Recuerde inactivarlo en la Maestra Tarifaria para que Inconsistencias lo pida en SIESA y MEDICAR.' : ''}`);
+      reabrir();
+    },
+  });
+  const reactivar = async (p) => {
+    if (!await confirmar('Reactivar producto', `El producto ${p.codigo} vuelve a quedar activo (estaba inactivo: ${p.motivo_inactivo || 'sin motivo'}).`, 'Reactivar')) { reabrir(); return; }
+    try { await api('cre_inactivar', { metodo: 'POST', datos: { id: p.id, inactivar: false } }); toast(`Producto ${p.codigo} reactivado.`); } catch (e) { toast(e.message, true); }
+    reabrir();
+  };
+  const filasProd = rp.productos.map((p) => h('tr', { class: p.estado === 'INACTIVO' ? 'fila-inactiva' : null },
+    h('td', {}, h('strong', {}, p.codigo)), h('td', {}, p.f120_id ?? '—'), h('td', {}, p.cum ?? ''), h('td', { title: p.descripcion || '' }, p.descripcion ?? ''),
+    h('td', {}, `${String(p.creado_en || '').slice(0, 10)} · ${p.creado_por_nombre ?? ''}`),
+    h('td', {}, p.en_siesa ? chip('SIESA', 'ok') : chip('No en SIESA', 'gris'), ' ', p.en_medicar ? chip('MEDICAR', 'ok') : chip('No en MEDICAR', 'gris')),
+    h('td', { title: p.estado === 'INACTIVO' ? `${p.motivo_inactivo || ''} · ${p.inactivado_por_nombre || ''} · ${String(p.inactivado_en || '').slice(0, 16)}` : '' },
+      p.estado === 'INACTIVO' ? chip('Inactivo', 'gris') : chip('Activo', 'ok'), p.estado === 'INACTIVO' && p.motivo_inactivo ? h('div', { class: 'nota' }, p.motivo_inactivo) : null),
+    h('td', {}, !rp.puede_inactivar ? '' : p.estado === 'INACTIVO'
+      ? h('button', { type: 'button', class: 'btn sec chico', onclick: () => reactivar(p) }, 'Reactivar')
+      : h('button', { type: 'button', class: 'btn sec chico', onclick: () => inactivar(p) }, 'Inactivar'))));
   form.replaceChildren(h('h2', {}, 'Creaciones y archivos de cargue'),
-    r.creaciones.length ? tablaConFiltros(['#', 'Fecha', 'Usuario', 'Productos', 'Códigos', ''], filas, { sinFiltro: [5], alto: 420 }) : h('p', { class: 'nota' }, 'Aún no se ha creado ningún producto.'),
+    r.creaciones.length ? tablaConFiltros(['#', 'Fecha', 'Usuario', 'Productos', 'Códigos', ''], filas, { sinFiltro: [5], alto: 300 }) : h('p', { class: 'nota' }, 'Aún no se ha creado ningún producto.'),
+    rp.productos.length ? h('h3', { style: 'margin-top:14px' }, `Productos creados (${miles(rp.productos.length)})`) : '',
+    rp.productos.length ? h('p', { class: 'nota' }, 'Un producto mal creado se inactiva con el motivo; no se borra y su código no se reutiliza.') : '',
+    rp.productos.length ? tablaConFiltros(['Código', 'f120_id', 'CUM', 'Descripción', 'Creado', 'En SIESA / MEDICAR', 'Estado', ''], filasProd, { sinFiltro: [7], alto: 320 }) : '',
     h('div', { class: 'fila-acciones' }, h('button', { class: 'btn sec derecha', value: 'cancelar', formnovalidate: true }, 'Cerrar')));
   form.onsubmit = () => {};
   dlg.classList.add('ancho');
@@ -1498,18 +1693,21 @@ async function historialCreaciones() {
 }
 
 /** Aprobaciones del Administrador: revisa los datos, los ajusta si hace falta y aprueba (se aplica en el catálogo / Maestra Tarifaria) o rechaza. */
-async function panelAprobaciones(alCambiar) {
+async function panelAprobaciones(alCambiar, tipoInicial = null) {
   const r = await api('sol_aprobaciones');
   // (2026-11-11) el Administrador revisa lo que registró el usuario de creación y solo aprueba o rechaza (con el motivo, para que lo corrija);
   // no vuelve a digitar datos ni precios
-  const volver = () => setTimeout(() => panelAprobaciones(alCambiar), 60);
+  const volver = () => setTimeout(() => panelAprobaciones(alCambiar, tipoSel), 60);
   const resolver = async (a, aprobar, motivo = '') => {
     await api('sol_resolver', { metodo: 'POST', datos: { id: a.id, aprobar, motivo } });
-    toast(aprobar ? 'Aprobado: se aplicó y las solicitudes se revalidaron.' : 'Rechazado: el usuario de creación ve el motivo para corregir.'); alCambiar();
+    toast(aprobar ? 'Aprobado: se aplicó y las solicitudes se revalidaron.' : 'Rechazado: quien lo registró ve el motivo para corregir.'); alCambiar();
   };
   const aprobar = async (a) => {
     const d = a.datos || {};
-    const que = a.tipo === 'INCLUIR_NT' ? `la línea ${lineaNT(d.contrato)} del CUM ${d.cum_facturar} en la Maestra Tarifaria con precio de venta ${pesos(d.precio_venta)} (sin IVA)`
+    const que = a.tipo === 'INCLUIR_NT' && d._fuera_contrato
+      ? `el precio de venta ${pesos(d.precio_venta)} (sin IVA) de la línea ${lineaNT(d.contrato)} del CUM ${d.cum_facturar}. Aún no está en el contrato (${d._fuera_contrato}): entra a la Maestra Tarifaria cuando el contrato lo incluya`
+      : a.tipo === 'INCLUIR_NT' ? `la línea ${lineaNT(d.contrato)} del CUM ${d.cum_facturar} en la Maestra Tarifaria con precio de venta ${pesos(d.precio_venta)} (sin IVA)`
+      : a.tipo === 'CLASIF_TECNICA' ? `la clasificación técnica del COD GEN ${a.clave}: riesgo DM ${d.riesgo_dm || '—'} · gestión ${d.gestion_bodega || '—'}`
       : `${SOL_TIPOS_APROBACION[a.tipo] || a.tipo}: ${a.clave}`;
     if (!await confirmar('Aprobar', `Se aprueba ${que}, tal como lo registró ${a.solicitado_por_nombre || 'el usuario de creación'}.`, 'Aprobar')) { volver(); return; }
     try { await resolver(a, true); } catch (e) { toast(e.message, true); }
@@ -1524,8 +1722,10 @@ async function panelAprobaciones(alCambiar) {
   const ETQ_DATO = { cum_facturar: 'CUM a facturar', cod_auf: 'COD AUF', cod_gen_audifarma: 'COD GEN', contrato: 'Línea', descripcion: 'Descripción',
     descripcion_general: 'Descripción genérica', cum: 'CUM', cod_mutual: 'ID MUTUAL', nombre: 'Laboratorio', envase: 'Envase', cantidad: 'Cantidad',
     unidad_orden: 'Unidad de orden', pos_no_pos: 'POS / NO POS', codigo_medicar: 'Cód. Medicar', concentracion_agrupada: 'Concentración',
-    principio_activo: 'Principio activo', forma_farmaceutica: 'Forma farmacéutica', grupo_farmacologico: 'Grupo farmacológico', via_administracion: 'Vía', cadena_frio: 'Cadena de frío' };
-  const AYUDA = { INCLUIR_NT: 'Revise el ID MUTUAL y el precio que propuso el usuario de creación: al aprobar se crea la línea en la Maestra Tarifaria con esos datos.' };
+    principio_activo: 'Principio activo', forma_farmaceutica: 'Forma farmacéutica', grupo_farmacologico: 'Grupo farmacológico', via_administracion: 'Vía', cadena_frio: 'Cadena de frío',
+    clasificacion_entrega: 'Clasificación de entrega', tipo_producto: 'Tipo 714 / 799', riesgo_dm: 'Tipos de riesgos DM', gestion_bodega: 'Gestión Bodega o SAF', cantidad_tope: 'Cantidad tope' };
+  const AYUDA = { INCLUIR_NT: 'Revise el ID MUTUAL y el precio que propuso el usuario de creación: al aprobar se crea la línea en la Maestra Tarifaria con esos datos.',
+    CLASIF_TECNICA: 'Revise el tipo de riesgo DM y la gestión Bodega / SAF: ya quedaron en el catálogo COD GEN; los productos que lo usan esperan esta aprobación para crearse.' };
   // datos de la tarjeta: precio, IVA, cómo se calculó y los precios de referencia
   const datosTarjeta = (d) => Object.entries(d).filter(([k, v]) => !k.startsWith('_') && v !== null && v !== '').flatMap(([k, v]) => {
     const dato = (t, x) => h('div', { class: 'dato' }, h('span', {}, t), h('strong', {}, x));
@@ -1540,11 +1740,16 @@ async function panelAprobaciones(alCambiar) {
   const tarjetas = r.pendientes.map((a) => h('article', { class: 'aprob-tarjeta', dataset: { tipo: a.tipo } },
     h('div', { class: 'aprob-cab' },
       h('span', { class: 'chip-estado e-alerta' }, svgIcono('pendiente'), SOL_TIPOS_APROBACION[a.tipo] || a.tipo),
-      h('span', { class: 'aprob-origen' }, a.lote_item_id ? `Fila ${a.fila} · COD AUF ${a.codigo_generico_audifarma ?? '—'} · CUM ${a.cum ?? '—'}` : 'Creado en el catálogo COD GEN (sin producto)'),
+      h('span', { class: 'aprob-origen' }, a.lote_item_id ? `Fila ${a.fila} · COD AUF ${a.codigo_generico_audifarma ?? '—'} · CUM ${a.cum ?? '—'}` : a.tipo === 'CLASIF_TECNICA' ? 'Catálogo COD GEN' : 'Creado en el catálogo COD GEN (sin producto)'),
       h('span', { class: 'espacio' }),
       h('span', { class: 'nota' }, `${a.solicitado_por_nombre ?? ''} · ${(a.solicitado_en || '').slice(0, 16)}`)),
     h('div', { class: 'datos-rejilla' }, ...datosTarjeta(a.datos || {})),
-    h('div', { class: 'aprob-pie' }, h('span', { class: 'nota' }, AYUDA[a.tipo] || 'Ya quedó creado como lo registró el usuario de creación: apruébelo si está correcto o recházelo con el motivo para que lo corrija.'),
+    a.tipo === 'CLASIF_TECNICA' && a.datos?._antes && (a.datos._antes.riesgo_dm || a.datos._antes.gestion_bodega) ? h('p', { class: 'nota' },
+      `Antes: riesgo DM ${a.datos._antes.riesgo_dm || '—'} · gestión ${a.datos._antes.gestion_bodega || '—'}`) : null,
+    a.tipo === 'INCLUIR_NT' && a.datos?._fuera_contrato ? h('div', { class: 'info-azul' }, svgIcono('pendiente'), h('span', {},
+      `Aún no está en el contrato (${a.datos._fuera_contrato}). Al aprobar queda aprobado solo el precio: el usuario de creación envía a incluir el producto `
+      + 'en el contrato y, cuando se cargue el contrato que lo incluye, la línea entra sola a la Maestra Tarifaria con este precio.')) : null,
+    h('div', { class: 'aprob-pie' }, h('span', { class: 'nota' }, AYUDA[a.tipo] ||'Ya quedó creado como lo registró el usuario de creación: apruébelo si está correcto o recházelo con el motivo para que lo corrija.'),
       h('span', { class: 'espacio' }),
       // type=button: están dentro del formulario del diálogo; sin él, el clic también enviaba el formulario de edición
       // y se aprobaba sin dejar corregir los datos
@@ -1553,7 +1758,39 @@ async function panelAprobaciones(alCambiar) {
   // conteo por tipo: filtra las tarjetas
   const porTipo = {};
   r.pendientes.forEach((a) => { porTipo[a.tipo] = (porTipo[a.tipo] || 0) + 1; });
-  let tipoSel = null;
+  let tipoSel = tipoInicial && porTipo[tipoInicial] ? tipoInicial : null;
+  // clasificación técnica (2026-12-11): el químico farmacéutico aprueba en bloque las que están a la vista (p.ej. las del cargue por planilla)
+  const nClasif = r.clasif_pendientes ?? porTipo.CLASIF_TECNICA ?? 0; // total real (el panel muestra hasta 500 tarjetas)
+  const btnBloque = nClasif && r.puede_clasificar ? h('button', { type: 'button', class: 'btn primario chico', onclick: async () => {
+    if (!await confirmar('Aprobar en bloque', `Se aprueban las ${miles(nClasif)} clasificaciones técnicas pendientes (riesgo DM / gestión Bodega o SAF), tal como quedaron en el catálogo COD GEN.`, 'Aprobar todas')) { volver(); return; }
+    try { const x = await api('sol_resolver_bloque', { metodo: 'POST', datos: { todas: true, aprobar: true } }); toast(`Aprobadas ${miles(x.resueltas)} clasificaciones técnicas.`); alCambiar(); }
+    catch (e) { toast(e.message, true); }
+    volver();
+  } }, svgIcono('aprobar'), `Aprobar las ${miles(nClasif)} clasificaciones técnicas`) : null;
+  // (2026-12-11) aprobación masiva por plantilla: se descarga con las pendientes, se diligencia APROBAR / RECHAZAR (con motivo) y se carga
+  const archivoClasif = h('input', { type: 'file', accept: '.xlsx', hidden: true });
+  const cargarClasif = async () => {
+    const archivo = archivoClasif.files[0]; archivoClasif.value = '';
+    if (!archivo) return;
+    try {
+      const p = await subirArchivo('clasif_excel', { modo: 'previsualizar' }, archivo, () => {});
+      const s = p.resumen;
+      if (s.errores) {
+        await confirmar('La plantilla tiene errores', `${miles(s.errores)} filas con error (no se aplicó nada). `
+          + p.errores.slice(0, 8).map((x) => `Fila ${x.fila} (${x.cod}): ${x.motivo}`).join(' · ') + (s.errores > 8 ? ` · y ${miles(s.errores - 8)} más.` : ''), 'Entendido');
+        volver(); return;
+      }
+      if (!s.aprobar && !s.rechazar) { toast('La plantilla no trae decisiones (DECISION vacía).', true); volver(); return; }
+      if (!await confirmar('Aplicar plantilla de aprobación', `Se aprueban ${miles(s.aprobar)} y se rechazan ${miles(s.rechazar)} clasificaciones técnicas`
+        + (s.sin_decision ? ` (${miles(s.sin_decision)} filas sin decisión quedan pendientes)` : '') + '. Los productos se revalidan al final.', 'Aplicar')) { volver(); return; }
+      const x = await subirArchivo('clasif_excel', { modo: 'aplicar' }, archivo, () => {});
+      toast(`Plantilla aplicada: ${miles(x.resumen.aprobar)} aprobadas y ${miles(x.resumen.rechazar)} rechazadas.`); alCambiar();
+    } catch (e) { toast(e.message, true); }
+    volver();
+  };
+  archivoClasif.addEventListener('change', cargarClasif);
+  const btnPlantilla = nClasif && r.puede_clasificar ? h('a', { class: 'btn sec chico', href: 'api.php?accion=clasif_plantilla', title: 'Excel con las clasificaciones pendientes: escriba APROBAR o RECHAZAR (con motivo) y cárguelo' }, svgIcono('bajar'), 'Plantilla de aprobación') : null;
+  const btnCargar = nClasif && r.puede_clasificar ? h('button', { type: 'button', class: 'btn sec chico', onclick: () => archivoClasif.click() }, svgIcono('subir'), 'Cargar plantilla') : null;
   const chips = Object.entries(porTipo).map(([t, n]) => h('button', { type: 'button', class: 'chip-estado e-gris chip-filtro', dataset: { tipo: t },
     onclick: () => { tipoSel = tipoSel === t ? null : t; pintarFiltro(); } }, `${miles(n)} ${SOL_TIPOS_APROBACION[t] || t}`));
   const pintarFiltro = () => {
@@ -1564,14 +1801,17 @@ async function panelAprobaciones(alCambiar) {
   dlg.onclose = null; dlg.oncancel = null;
   const encabezado = h('div', { class: 'form-encabezado' },
     h('div', {}, h('h2', {}, 'Aprobaciones pendientes'),
-      h('p', { class: 'nota' }, r.pendientes.length ? 'Lo que registró el usuario de creación y espera su aprobación. Al aprobar o rechazar, los productos se revalidan.' : 'No hay solicitudes por resolver.')),
+      h('p', { class: 'nota' }, !r.pendientes.length ? 'No hay solicitudes por resolver.' : r.solo_clasificacion
+        ? 'Clasificación técnica del COD GEN (tipo de riesgo DM y gestión Bodega / SAF) que espera su aprobación. Al aprobar o rechazar, los productos se revalidan.'
+        : 'Lo que registró el usuario de creación y espera su aprobación. Al aprobar o rechazar, los productos se revalidan.')),
     h('button', { type: 'button', class: 'btn-icono cerrar-x', 'aria-label': 'Cerrar', onclick: () => dlg.close() }, '✕'));
   form.replaceChildren(encabezado,
-    r.pendientes.length ? h('div', { class: 'resumen-estados' }, h('span', { class: 'nota' }, `${miles(r.pendientes.length)} pendientes:`), ...chips) : '',
+    r.pendientes.length ? h('div', { class: 'resumen-estados' }, h('span', { class: 'nota' }, `${miles(r.pendientes.length)} pendientes:`), ...chips, btnBloque ? h('span', { class: 'espacio' }) : '', btnPlantilla || '', btnCargar || '', archivoClasif, btnBloque || '') : '',
     r.pendientes.length ? h('div', { class: 'aprob-lista' }, ...tarjetas)
       : h('div', { class: 'vacio-caja' }, svgIcono('ok', 'ico-vacio'), h('p', { class: 'nota' }, 'Todo al día.')),
     h('div', { class: 'form-pie' }, h('span', { class: 'espacio' }), h('button', { class: 'btn sec', value: 'cancelar', formnovalidate: true }, 'Cerrar')));
   form.onsubmit = () => {};
+  if (tipoSel) pintarFiltro(); // abierto desde el catálogo COD GEN: solo la clasificación técnica
   form.classList.add('form-producto');
   dlg.classList.add('ancho');
   dlg.addEventListener('close', () => {
@@ -1808,6 +2048,8 @@ async function pNota(c) {
     { titulo: 'CONCENTRACION RIPS', campo: 'umm_rips' },
     { titulo: 'UNIDAD MEDIDA RIPS', campo: 'upr_rips' },
     { titulo: 'CLASIFICACION DE ENTREGA', campo: 'clasificacion_entrega' }, // del catálogo COD GEN por COD AUF, después de los RIPS (2026-11-05)
+    { titulo: 'TIPOS DE RIESGOS DM', campo: 'riesgo_dm' }, // del catálogo COD GEN por COD AUF (2026-12-11)
+    { titulo: 'GESTION BODEGA O SAF', campo: 'gestion_bodega' },
     { titulo: 'OBSERVACIONES', campo: 'reglas', valor: (f) => {
       // validada, con alerta o con error (pedido del usuario, 2026-11-05); la inactiva no se valida
       const m = f.motivos || [];
@@ -2183,6 +2425,8 @@ function editarNT(f, alGuardar, base = {}) {
         campo('cod_mutual', 'COD MUTUAL', c.cod_mutual),
         h('label', {}, 'PLU', ro(f.plu || f.referencia_siesa || 'Sin PLU en SIESA')),
         h('label', {}, 'Clasificación de entrega', ro(f.clasificacion_entrega || 'Sin asignar')),
+        h('label', {}, 'Tipos de riesgos DM', ro(f.riesgo_dm || 'Sin asignar')),
+        h('label', {}, 'Gestión Bodega o SAF', ro(f.gestion_bodega || 'Sin asignar')),
         h('label', { class: 'ancho-doble' }, 'Descripción completa', ro(f.descripcion_siesa || 'No está en el Maestro SIESA'))),
       seccion(3, 'Información INVIMA y RIPS', campo('cum', 'CUM', c.cum),
         ...DATOS_MT.map(([k, etiqueta]) => campo(`mt_${k}`, etiqueta, k === 'estado_registro' ? estadoReg : dm[k]))),
@@ -2403,7 +2647,7 @@ function panelImportarNT(abierto, alAplicar, titulo = 'Importar / actualizar des
 }
 
 const CATS = [
-  ['molecula', 'COD GEN (moléculas)', [['cod_gen_audifarma', 'Cód. Audifarma'], ['descripcion_general', 'Descripción'], ['codigo_medicar', 'Cód. Medicar'], ['concentracion_agrupada', 'Concentración'], ['principio_activo', 'Principio activo'], ['forma_farmaceutica', 'Forma'], ['via_administracion', 'Vía'], ['pos_no_pos', 'POS / NO POS'], ['cadena_frio', 'Frío'], ['clasificacion_entrega', 'Clasificación de entrega'], ['activo', 'Estado']]],
+  ['molecula', 'COD GEN (moléculas)', [['cod_gen_audifarma', 'Cód. Audifarma'], ['descripcion_general', 'Descripción'], ['codigo_medicar', 'Cód. Medicar'], ['concentracion_agrupada', 'Concentración'], ['principio_activo', 'Principio activo'], ['forma_farmaceutica', 'Forma'], ['via_administracion', 'Vía'], ['pos_no_pos', 'POS / NO POS'], ['excepcion_upc', 'Excepción UPC'], ['cadena_frio', 'Frío'], ['clasificacion_entrega', 'Clasificación de entrega'], ['tipo_producto', 'Tipo 714/799'], ['riesgo_dm', 'Tipos de riesgos DM'], ['gestion_bodega', 'Gestión Bodega o SAF'], ['activo', 'Estado']]],
   ['laboratorio', 'Laboratorios', [['codigo', 'Código'], ['nombre', 'Laboratorio'], ['activo', 'Estado']]],
   ['presentacion', 'Presentaciones', [['codigo', 'Código'], ['presentacion_agrupada', 'Presentación'], ['unidad_orden', 'Unidad de orden'], ['activo', 'Estado']]],
   ['subplan', 'Subplanes Medicar', [['id_subplan', 'ID'], ['nombre', 'Subplán'], ['clasificacion', 'Clasificación'], ['fuente', 'Fuente de precio'], ['activo', 'Estado']]],
@@ -2911,6 +3155,12 @@ function editarMolecula(f, sug, alGuardar, pre = {}) {
   const dlg = $('#dialogo'); const form = $('#dialogo-form');
   const propone = !puede('CATALOGO.EDITAR'); // usuario de creación: lo que guarda queda pendiente de aprobación (2026-11-17)
   const motivoRechazo = f?.aprobacion === 'RECHAZADO' ? (sug.rechazos?.[f.cod_gen_audifarma] || 'sin motivo') : null;
+  // clasificación técnica (2026-12-11): el tipo de riesgo DM y la gestión Bodega / SAF los aprueba el químico farmacéutico
+  const clasifRechazo = f?.clasif_aprobacion === 'RECHAZADO' ? (sug.clasif_rechazos?.[f.cod_gen_audifarma] || 'sin motivo') : null;
+  // usuario de creación con un COD GEN ya aprobado cuya clasificación está pendiente o rechazada: solo corrige esos dos campos
+  const soloClasif = propone && !!f && !['PENDIENTE', 'RECHAZADO'].includes(f.aprobacion) && ['PENDIENTE', 'RECHAZADO'].includes(f.clasif_aprobacion);
+  const selOpc = (v, ops, req, etq = {}) => { const e = h('select', { required: req }, h('option', { value: '' }, f ? 'Sin asignar' : 'Seleccione…'),
+    ...(ops || []).map((o) => h('option', { value: o }, etq[o] || o))); e.value = v ?? ''; return e; };
   dlg.onclose = null; dlg.oncancel = null;
   const campo = (nombre, etiqueta, el, ayuda = '') => { if (nombre) el.name = nombre; return h('label', {}, etiqueta, el, ayuda ? h('span', { class: 'nota' }, ayuda) : null); };
   const txt = (v, attrs = {}) => { const e = h('input', { type: 'text', autocomplete: 'off', ...attrs }); e.value = v ?? ''; return e; };
@@ -2926,13 +3176,28 @@ function editarMolecula(f, sug, alGuardar, pre = {}) {
     via_administracion: autocompletar(txt(f?.via_administracion, { required: true }), sug.via_administracion || []),
     grupo_farmacologico: autocompletar(txt(f?.grupo_farmacologico, { required: true }), sug.grupo_farmacologico || []),
     pos_no_pos: sel(f?.pos_no_pos, sug.listas.pos_no_pos),
+    // nota de la excepción UPC (2026-12-11): solo para «POS Y NO POS», p.ej. el diagnóstico financiado por la UPC
+    excepcion_upc: txt(f?.excepcion_upc, { maxlength: 300, placeholder: 'ej. financiado por la UPC para el diagnóstico …' }),
     cadena_frio: sel(f?.cadena_frio, sug.listas.cadena_frio),
     // clasificación de entrega (2026-11-05): obligatoria al crear; alimenta la Maestra Tarifaria por COD AUF
     clasificacion_entrega: (() => { const e = h('select', { required: !f }, h('option', { value: '' }, f ? 'Sin asignar' : 'Seleccione…'),
       ...(sug.listas.clasificacion_entrega || []).map((o) => h('option', { value: o }, o === 'MTOS DE APLICACION' ? 'MTOS DE APLICACIÓN' : o)));
       e.value = f?.clasificacion_entrega ?? ''; return e; })(),
     cantidad_tope: txt(f?.cantidad_tope, { type: 'number', min: '0' }),
+    tipo_producto: selOpc(f?.tipo_producto, sug.listas.tipo_producto, !f, { 714: '714 · Medicamentos', 799: '799 · Insumos' }),
+    riesgo_dm: selOpc(f?.riesgo_dm, sug.listas.riesgo_dm, false),
+    gestion_bodega: selOpc(f?.gestion_bodega, sug.listas.gestion_bodega, false, { 'TODOS LOS EF': 'TODOS LOS EF' }),
   };
+  // 799 (insumos): riesgo DM y gestión obligatorios; 714: riesgo NO APLICA si está vacío
+  let naAuto = false; // NO APLICA puesto solo por ser 714: al pasar a 799 se limpia para elegir el riesgo real
+  const reglasDM = () => {
+    const es799 = c.tipo_producto.value === '799';
+    c.riesgo_dm.required = es799; c.gestion_bodega.required = es799;
+    if (c.tipo_producto.value === '714' && !c.riesgo_dm.value) { c.riesgo_dm.value = 'NO APLICA'; naAuto = true; }
+    if (es799 && naAuto) { c.riesgo_dm.value = ''; naAuto = false; }
+  };
+  c.riesgo_dm.addEventListener('change', () => { naAuto = false; });
+  c.tipo_producto.addEventListener('change', reglasDM); reglasDM();
   const nombreDe = (k) => (c[k]?.matches?.('input, select') ? c[k] : c[k]?.querySelector?.('input')); // autocompletar envuelve el campo
   // COD AUF (2026-11-17): se corrige solo mientras no esté en la Maestra Tarifaria, en productos creados, SIESA ni MEDICAR; luego queda cerrado
   const codCampo = f ? ro(f.cod_gen_audifarma) : null;
@@ -2978,7 +3243,8 @@ function editarMolecula(f, sug, alGuardar, pre = {}) {
       h('div', { class: 'det-sub' },
         f ? h('span', { class: 'pill-codigo' }, `Cód. Medicar ${f.codigo_medicar}`) : h('span', { class: 'pill-codigo' }, `Cód. Medicar ${sug.siguiente_medicar || '—'} (automático)`),
         f ? h('span', { class: `chip-estado e-${Number(f.activo) ? 'ok' : 'gris'}` }, svgIcono(Number(f.activo) ? 'ok' : 'pendiente'), Number(f.activo) ? 'Activo' : 'Inactivo') : null,
-        propone ? h('span', { class: 'chip-estado e-alerta' }, svgIcono('pendiente'), 'Queda pendiente de aprobación del Administrador')
+        soloClasif ? h('span', { class: 'chip-estado e-alerta' }, svgIcono('pendiente'), 'Solo se corrige la clasificación técnica (la aprueba el químico farmacéutico)')
+          : propone ? h('span', { class: 'chip-estado e-alerta' }, svgIcono('pendiente'), 'Queda pendiente de aprobación del Administrador')
           : h('span', { class: 'nota' }, 'Queda en auditoría. Los COD GEN no se eliminan: se inactivan.'))),
     h('button', { type: 'button', class: 'btn-icono cerrar-x', title: 'Cerrar (Esc)', 'aria-label': 'Cerrar', onclick: () => dlg.close() }, '✕'));
   const err = h('p', { class: 'error', role: 'alert' });
@@ -2998,15 +3264,28 @@ function editarMolecula(f, sug, alGuardar, pre = {}) {
         campo('principio_activo', 'Principio activo', c.principio_activo), campo('concentracion_agrupada', 'Concentración agrupada', c.concentracion_agrupada),
         campo(null, 'Forma farmacéutica', c.forma_farmaceutica), campo(null, 'Vía de administración', c.via_administracion), campo(null, 'Grupo farmacológico', c.grupo_farmacologico)),
       seccion(3, 'Clasificación y estado',
-        h('div', { class: 'ancho-doble' }, campo('pos_no_pos', 'POS / NO POS', c.pos_no_pos, 'Define el subplán de sus líneas EVENTO: EVENTO POS o EVENTO NO PBS.')),
+        h('div', { class: 'ancho-doble' }, campo('pos_no_pos', 'POS / NO POS', c.pos_no_pos, 'Define el subplán de sus líneas EVENTO: EVENTO POS o EVENTO NO PBS. «POS Y NO POS» (excepción UPC): con el COD MUTUAL en el Contrato Evento va en los dos.')),
+        h('div', { class: 'ancho-total', hidden: true, dataset: { excepcion: '1' } }, campo('excepcion_upc', 'Excepción UPC (opcional)', c.excepcion_upc, 'Por qué es POS y NO POS a la vez (p.ej. el diagnóstico que financia la UPC).')),
         campo('cadena_frio', 'Cadena de frío', c.cadena_frio), campo('cantidad_tope', 'Cantidad tope', c.cantidad_tope),
         campo('clasificacion_entrega', 'Clasificación de entrega', c.clasificacion_entrega),
-        f && !propone ? h('div', { class: 'campo-interruptor ancho-total' }, interruptor, h('strong', {}, 'Activo'), estadoTxt) : null)),
+        f && !propone ? h('div', { class: 'campo-interruptor ancho-total' }, interruptor, h('strong', {}, 'Activo'), estadoTxt) : null),
+      seccion(4, 'Clasificación técnica',
+        campo('tipo_producto', 'Tipo 714 / 799', c.tipo_producto, 'En los 799 (insumos) el riesgo DM y la gestión son obligatorios.'),
+        campo('riesgo_dm', 'Tipos de riesgos DM', c.riesgo_dm), campo('gestion_bodega', 'Gestión Bodega o SAF', c.gestion_bodega),
+        h('div', { class: 'ancho-total' },
+          clasifRechazo ? h('div', { class: 'lista-val' }, h('div', { class: 'val-item v-error' }, h('div', { class: 'val-cab' }, svgIcono('error'),
+            h('strong', {}, 'Clasificación rechazada por el químico farmacéutico:'), h('span', {}, ` ${clasifRechazo}. Corrija el riesgo DM o la gestión y guarde.`))))
+          : f?.clasif_aprobacion === 'PENDIENTE' ? h('span', { class: 'chip-estado e-alerta' }, svgIcono('pendiente'), 'Riesgo DM y gestión: pendientes de aprobación del químico farmacéutico')
+          : h('span', { class: 'nota' }, 'Si cambia el riesgo DM o la gestión, el químico farmacéutico los revisa y los aprueba.')))),
     err,
     h('div', { class: 'form-pie' }, h('span', { class: 'espacio' }),
       h('button', { class: 'btn sec', value: 'cancelar', formnovalidate: true }, 'Cancelar'),
-      h('button', { class: 'btn primario', value: 'ok' }, svgIcono('ok'), propone ? 'Enviar para aprobación' : f ? 'Guardar' : 'Crear COD GEN')));
+      h('button', { class: 'btn primario', value: 'ok' }, svgIcono('ok'), soloClasif ? 'Guardar clasificación' : propone ? 'Enviar para aprobación' : f ? 'Guardar' : 'Crear COD GEN')));
   ['forma_farmaceutica', 'via_administracion', 'grupo_farmacologico'].forEach((k) => { nombreDe(k).name = k; });
+  // la nota de la excepción UPC se muestra solo con «POS Y NO POS»
+  const verExcepcion = () => { const z = form.querySelector('[data-excepcion]'); if (z) z.hidden = c.pos_no_pos.value !== 'POS Y NO POS'; };
+  c.pos_no_pos.addEventListener('change', verExcepcion); verExcepcion();
+  if (soloClasif) Object.keys(c).filter((k) => !['riesgo_dm', 'gestion_bodega'].includes(k)).forEach((k) => { const e = nombreDe(k); if (e) e.disabled = true; });
   form.onsubmit = async (ev) => {
     if (ev.submitter?.value === 'cancelar') return;
     ev.preventDefault(); err.textContent = '';
@@ -3016,7 +3295,8 @@ function editarMolecula(f, sug, alGuardar, pre = {}) {
     try {
       const r = await api('molecula_guardar', { metodo: 'POST', datos: { ...v, id: f?.id, activo } });
       dlg.close();
-      toast(propone ? `COD GEN ${r.registro?.cod_gen_audifarma ?? ''} enviado: queda pendiente de aprobación del Administrador.`
+      toast(soloClasif ? (r.aviso || 'Guardado. Si cambió el riesgo DM o la gestión, queda pendiente del químico farmacéutico.')
+        : propone ? `COD GEN ${r.registro?.cod_gen_audifarma ?? ''} enviado: queda pendiente de aprobación del Administrador.${r.aviso ? ` ${r.aviso}` : ''}`
         : r.aviso || 'COD GEN guardado. La Maestra Tarifaria se recalcula con el cambio.', !propone && !!r.aviso);
       alGuardar();
     } catch (e) { err.textContent = e.message; }
@@ -3081,8 +3361,20 @@ async function pCatalogos(c) {
     const columnas = cols.map(([campo, titulo]) => ({
       campo, titulo,
       valor: ['activo', 'habilitado'].includes(campo) ? (f) => (f.aprobacion === 'PENDIENTE' ? chip('Pendiente de aprobación', 'alerta')
-        : f.aprobacion === 'RECHAZADO' ? chip('Rechazado', 'error') : Number(f[campo]) ? chip('Activo', 'ok') : chip('Inactivo', 'gris')) : null,
+        : f.aprobacion === 'RECHAZADO' ? chip('Rechazado', 'error') : Number(f[campo]) ? chip('Activo', 'ok') : chip('Inactivo', 'gris'))
+        // (2026-12-11) gestión Bodega / SAF: muestra si la clasificación técnica espera al químico farmacéutico o la rechazó
+        : campo === 'gestion_bodega' ? (f) => h('span', {}, f.gestion_bodega ?? '', f.clasif_aprobacion === 'PENDIENTE' ? chip('Pendiente químico', 'alerta')
+          : f.clasif_aprobacion === 'RECHAZADO' ? chip('Rechazada químico', 'error') : '') : null,
     }));
+    // químico farmacéutico / Administrador: aprobaciones de la clasificación técnica (riesgo DM y gestión), desde el catálogo COD GEN
+    if (k === 'molecula' && puede('CLASIFICACION.APROBAR')) {
+      const btnClasif = h('button', { type: 'button', class: 'btn sec resaltado', hidden: true, onclick: () => panelAprobaciones(() => pintar(), 'CLASIF_TECNICA') }, svgIcono('aprobar'));
+      zona.append(h('div', { class: 'cat-nuevo' }, btnClasif));
+      api('sol_aprobaciones').then((r) => {
+        const n = r.pendientes.filter((a) => a.tipo === 'CLASIF_TECNICA').length;
+        if (n) { btnClasif.hidden = false; btnClasif.append(`Aprobar clasificación técnica (${miles(n)} pendientes)`); }
+      }).catch(() => {});
+    }
     if (editable && EDITORES[k]) {
       // Al guardar se recalculan los códigos Medicar repetidos (aviso y filtro «Ver los N en la tabla»), pedido del usuario 2026-11-05:
       // antes el aviso y el filtro quedaban con los de cuando se abrió el catálogo
@@ -3134,8 +3426,9 @@ async function pCatalogos(c) {
     } else if (proponer && k === 'molecula') {
       const refrescar = async () => { Object.assign(sug, await api('catalogo_sugerencias')); t.refrescar(); };
       // solo los que esperan aprobación o fueron rechazados: se corrigen y se reenvían
-      columnas.push({ titulo: 'Acciones', filtro: false, valor: (f) => (['PENDIENTE', 'RECHAZADO'].includes(f.aprobacion)
-        ? h('button', { type: 'button', class: 'btn-icono', title: f.aprobacion === 'RECHAZADO' ? 'Corregir y reenviar' : 'Corregir', 'aria-label': 'Corregir', onclick: () => editarMolecula(f, sug, refrescar) }, svgIcono('editar')) : '') });
+      // también los aprobados con la clasificación técnica pendiente o rechazada (solo corrige riesgo DM y gestión; 2026-12-11)
+      columnas.push({ titulo: 'Acciones', filtro: false, valor: (f) => (['PENDIENTE', 'RECHAZADO'].includes(f.aprobacion) || ['PENDIENTE', 'RECHAZADO'].includes(f.clasif_aprobacion)
+        ? h('button', { type: 'button', class: 'btn-icono', title: f.aprobacion === 'RECHAZADO' || f.clasif_aprobacion === 'RECHAZADO' ? 'Corregir y reenviar' : 'Corregir', 'aria-label': 'Corregir', onclick: () => editarMolecula(f, sug, refrescar) }, svgIcono('editar')) : '') });
       zona.append(h('div', { class: 'cat-nuevo' },
         h('button', { class: 'btn primario', onclick: () => editarMolecula(null, sug, refrescar) }, svgIcono('mas'), 'Nuevo COD GEN'),
         h('span', { class: 'nota' }, svgIcono('pendiente'), 'Lo que cree queda «Pendiente de aprobación» del Administrador; los productos que lo usan esperan esa aprobación para crearse. Puede corregir los pendientes y los rechazados.')));
@@ -3347,8 +3640,8 @@ async function pPerfiles(c) {
     }
     tbody.append(h('tr', {}, h('td', { title: p.codigo }, p.nombre, h('span', { class: 'permiso-cod' }, p.codigo)),
       ...r.perfiles.map((pf) => {
-        const exclusivo = pf.codigo !== 'ADMIN' && r.solo_admin.includes(p.codigo);
-        return h('td', { title: exclusivo ? 'Exclusivo del Administrador' : null }, h('input', { type: 'checkbox', dataset: { perfil: pf.id, permiso: p.codigo },
+        const exclusivo = (r.bloqueados?.[pf.codigo] ?? (pf.codigo !== 'ADMIN' ? r.solo_admin : [])).includes(p.codigo);
+        return h('td', { title: exclusivo ? (pf.codigo === 'ADMIN_JR' ? 'El Administrador junior no puede tenerlo' : 'Exclusivo del Administrador') : null }, h('input', { type: 'checkbox', dataset: { perfil: pf.id, permiso: p.codigo },
           checked: asignado.has(`${pf.id}|${p.codigo}`), disabled: exclusivo, 'aria-label': `${pf.nombre}: ${p.nombre}` }));
       })));
   }
@@ -3402,10 +3695,17 @@ function pAuditoria(c) {
 
 // ------------------------------------------------------------------ sesión
 function mostrarLogin() {
-  estado.usuario = null;
+  const yaEstaba = !estado.usuario && !$('#vista-login').hidden;
+  estado.usuario = null; estado.permisos = []; estado.perfiles = [];
+  // (2026-12-14) al cerrar o vencerse la sesión: se cierran las ventanas abiertas (quedaban encima del ingreso), se limpia la página y al
+  // volver a entrar se llega al Inicio; el servidor creó un token de seguridad nuevo, así que se toma de una vez (antes tocaba refrescar)
+  document.querySelectorAll('dialog[open]').forEach((d) => { try { d.close(); } catch { /* ya cerrada */ } });
+  $('#pagina').replaceChildren();
+  if (location.hash) history.replaceState(null, '', location.pathname + location.search);
   $('#vista-app').hidden = true;
   $('#vista-login').hidden = false;
   $('#login-modo').textContent = estado.modoPrueba ? 'Modo prueba local: datos en SQLite, no en el servidor.' : '';
+  if (!yaEstaba) api('sesion').then((s) => { estado.csrf = s.csrf; }).catch(() => {});
 }
 function mostrarApp() {
   $('#vista-login').hidden = true;
@@ -3435,14 +3735,27 @@ $('#form-login').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const fd = new FormData(ev.target);
   $('#login-error').textContent = '';
+  const entrar = () => api('login', { metodo: 'POST', datos: { usuario: fd.get('usuario'), clave: fd.get('clave') } });
   try {
-    const r = await api('login', { metodo: 'POST', datos: { usuario: fd.get('usuario'), clave: fd.get('clave') } });
+    let r;
+    try { r = await entrar(); } catch (e) {
+      // token de seguridad vencido (la sesión se cerró en el servidor): se toma uno nuevo y se reintenta una vez, sin refrescar la página
+      if (!/token de seguridad/i.test(e.message)) throw e;
+      estado.csrf = (await api('sesion')).csrf;
+      r = await entrar();
+    }
     Object.assign(estado, { csrf: r.csrf, usuario: r.usuario, permisos: r.permisos, perfiles: r.perfiles });
     ev.target.reset();
+    if (location.hash) history.replaceState(null, '', location.pathname + location.search); // al entrar: el Inicio
     mostrarApp();
   } catch (e) { $('#login-error').textContent = e.message; }
 });
-$('#btn-salir').addEventListener('click', async () => { olvidarFiltros(); try { const r = await api('logout', { metodo: 'POST' }); estado.csrf = r.csrf; } finally { location.hash = ''; iniciar(); } });
+$('#btn-salir').addEventListener('click', async () => {
+  olvidarFiltros();
+  try { await api('logout', { metodo: 'POST' }); } catch { /* la sesión ya estaba cerrada */ }
+  mostrarLogin(); // sin ventanas abiertas y sin la página anterior
+  iniciar().catch(() => {}); // toma el token de seguridad nuevo
+});
 $('#btn-clave').addEventListener('click', () => dialogoClave(false));
 $('#btn-menu').addEventListener('click', () => $('#menu').classList.toggle('abierto'));
 // Menú lateral plegable (pedido del usuario, 2026-11-05): solo íconos para dar más espacio a la página; se recuerda en este navegador

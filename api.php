@@ -215,12 +215,35 @@ function cor_revisar_tras_cargue(string $base, int $usuarioId): void {
     }
 }
 
+/**
+ * Tipos de aprobación que resuelve el usuario: true = todos (Administrador: CATALOGO.EDITAR y CLASIFICACION.APROBAR); con CATALOGO.EDITAR solo
+ * (Administrador junior) = los del Administrador sin la clasificación técnica; con CLASIFICACION.APROBAR solo (químico) = ['CLASIF_TECNICA']; [] = ninguno.
+ */
+function sol_tipos_que_aprueba(int $usuarioId): bool|array {
+    $p = permisos_de($usuarioId);
+    $admin = in_array('CATALOGO.EDITAR', $p, true); $quimico = in_array('CLASIFICACION.APROBAR', $p, true);
+    if ($admin && $quimico) return true;
+    if ($admin) return ['MOLECULA', 'LABORATORIO', 'PRESENTACION', 'ASIGNAR_POS', 'INCLUIR_NT'];
+    return $quimico ? ['CLASIF_TECNICA'] : [];
+}
+
 /** Permisos que solo puede tener el perfil Administrador (decisiones del usuario, 2026-09-25). */
 const PERMISOS_SOLO_ADMIN = ['BASE.ACTUALIZAR', 'CATALOGO.EDITAR', 'USUARIO.GESTIONAR', 'PERFIL.ASIGNAR', 'PARAMETRO.ADMINISTRAR', 'PRECIO.ASIGNAR', 'PRECIO.APROBAR_EXCEPCION', 'NT.GESTIONAR'];
+/** Administración de la seguridad: solo el Administrador (el Administrador junior no puede darse otros permisos ni perfiles; 2026-12-11). */
+const PERMISOS_SEGURIDAD = ['USUARIO.GESTIONAR', 'PERFIL.ASIGNAR', 'PARAMETRO.ADMINISTRAR'];
+
+/** Permisos que NO puede tener un perfil: el Administrador, ninguno; el Administrador junior, la seguridad y la clasificación técnica del químico. */
+function permisos_bloqueados(string $perfil): array {
+    return match ($perfil) {
+        'ADMIN' => [],
+        'ADMIN_JR' => [...PERMISOS_SEGURIDAD, 'CLASIFICACION.APROBAR'],
+        default => PERMISOS_SOLO_ADMIN,
+    };
+}
 
 // ------------------------------------------------------------------ catálogos consultables
 const CATALOGOS = [
-    'molecula'     => ['cat_molecula', 'id, cod_gen_audifarma, descripcion_general, codigo_medicar, concentracion_agrupada, principio_activo, forma_farmaceutica, grupo_farmacologico, via_administracion, pos_no_pos, cadena_frio, clasificacion_entrega, cantidad_tope, activo, aprobacion', ['cod_gen_audifarma', 'descripcion_general', 'codigo_medicar', 'principio_activo'], 'cod_gen_audifarma'],
+    'molecula'     => ['cat_molecula', 'id, cod_gen_audifarma, descripcion_general, codigo_medicar, concentracion_agrupada, principio_activo, forma_farmaceutica, grupo_farmacologico, via_administracion, pos_no_pos, cadena_frio, clasificacion_entrega, tipo_producto, riesgo_dm, gestion_bodega, clasif_aprobacion, excepcion_upc, cantidad_tope, activo, aprobacion', ['cod_gen_audifarma', 'descripcion_general', 'codigo_medicar', 'principio_activo'], 'cod_gen_audifarma'],
     'laboratorio'  => ['cat_laboratorio', 'id, codigo, nombre, activo, aprobacion', ['codigo', 'nombre'], 'nombre'],
     'presentacion' => ['cat_presentacion', 'id, codigo, presentacion_agrupada, unidad_orden, activo, aprobacion', ['codigo', 'presentacion_agrupada', 'unidad_orden'], 'presentacion_agrupada'],
     'lista'        => ['cat_lista_valor', 'id, lista, valor, orden, activo', ['valor'], 'orden, valor'],
@@ -289,6 +312,8 @@ $acciones = [
             'catalogos_mes' => ['molecula' => $nuevos('MOLECULA_CREAR'), 'laboratorio' => $nuevos('LABORATORIO_CREAR'), 'presentacion' => $nuevos('PRESENTACION_CREAR')],
             'actividad' => actividad_reciente($pdo, $verTodo ? null : (int) $u['id'], 4),
             'ver_auditoria' => $verTodo,
+            // alertas de la clasificación técnica del COD GEN (2026-12-11): Administrador, Administrador junior, químico y usuario de creación
+            'clasificacion' => array_intersect(['CATALOGO.EDITAR', 'CLASIFICACION.APROBAR', 'PRODUCTO.CREAR'], permisos_de((int) $u['id'])) ? molecula_clasif_resumen($pdo) : null,
         ];
     }],
 
@@ -510,8 +535,9 @@ $acciones = [
     'sol_actual' => ['GET', function () {
         $u = requerir_permiso('PRODUCTO.CREAR');
         $id = transaccion(fn() => sol_abierta(db(), $u['id']));
-        return sol_detalle(db(), $id) + ['puede_aprobar' => in_array('CATALOGO.EDITAR', permisos_de($u['id']), true),
-            'aprobaciones_pendientes' => count(sol_aprobaciones(db()))];
+        $tipos = sol_tipos_que_aprueba($u['id']);
+        return sol_detalle(db(), $id) + ['puede_aprobar' => (bool) $tipos,
+            'aprobaciones_pendientes' => count(array_filter(sol_aprobaciones(db()), fn($a) => $tipos === true || in_array($a['tipo'], (array) $tipos, true)))];
     }],
     // carga masiva desde Excel (6.9): plantilla, vista previa y aplicar
     'sol_plantilla' => ['GET', function () {
@@ -596,6 +622,16 @@ $acciones = [
         requerir_permiso('PRODUCTO.CREAR');
         return ['creaciones' => cre_historial(db())];
     }],
+    // productos creados: lista, inactivar / reactivar (2026-12-14)
+    'cre_productos' => ['GET', function () {
+        $u = requerir_permiso('PRODUCTO.CREAR');
+        return ['productos' => cre_productos(db()), 'puede_inactivar' => in_array('CATALOGO.EDITAR', permisos_de($u['id']), true)];
+    }],
+    'cre_inactivar' => ['POST', function () {
+        $u = requerir_permiso('CATALOGO.EDITAR');
+        $in = entrada();
+        return transaccion(fn() => cre_inactivar(db(), (int) ($in['id'] ?? 0), !empty($in['inactivar']), (string) ($in['motivo'] ?? ''), $u['id']));
+    }],
     'cre_descargar' => ['GET', function () {
         $u = requerir_permiso('PRODUCTO.DESCARGAR');
         $id = (int) ($_GET['id'] ?? 0);
@@ -609,15 +645,54 @@ $acciones = [
         exit;
     }],
     'sol_aprobaciones' => ['GET', function () {
-        requerir_permiso('CATALOGO.EDITAR');
-        return ['pendientes' => sol_aprobaciones(db()),
-                'resueltas' => array_slice(array_merge(sol_aprobaciones(db(), 'APROBADA'), sol_aprobaciones(db(), 'RECHAZADA')), 0, 100)];
+        // (2026-12-11) el Administrador ve todas; quien solo tiene CLASIFICACION.APROBAR (químico farmacéutico) ve solo la clasificación técnica
+        $tipos = sol_tipos_que_aprueba(requerir_login()['id']);
+        if (!$tipos) throw new ErrorApi('No tiene permiso para esta acción (CATALOGO.EDITAR o CLASIFICACION.APROBAR).', 403);
+        $filtro = fn(array $l) => array_values(array_filter($l, fn($a) => $tipos === true || in_array($a['tipo'], $tipos, true)));
+        return ['pendientes' => $filtro(sol_aprobaciones(db())),
+                'resueltas' => array_slice($filtro(array_merge(sol_aprobaciones(db(), 'APROBADA'), sol_aprobaciones(db(), 'RECHAZADA'))), 0, 100),
+                'clasif_pendientes' => (int) db()->query("SELECT COUNT(*) FROM proc_aprobacion WHERE tipo = 'CLASIF_TECNICA' AND estado = 'PENDIENTE'")->fetchColumn(),
+                'solo_clasificacion' => $tipos === ['CLASIF_TECNICA'], 'puede_clasificar' => $tipos === true || in_array('CLASIF_TECNICA', $tipos, true)];
     }],
     'sol_resolver' => ['POST', function () {
-        $u = requerir_permiso('CATALOGO.EDITAR');
+        $u = requerir_login();
         $in = entrada();
+        $st = db()->prepare('SELECT tipo FROM proc_aprobacion WHERE id = ?'); $st->execute([(int) ($in['id'] ?? 0)]);
+        $tipo = (string) $st->fetchColumn();
+        // la clasificación técnica la resuelve quien tiene CLASIFICACION.APROBAR; lo demás, el Administrador (CATALOGO.EDITAR)
+        requerir_permiso($tipo === 'CLASIF_TECNICA' ? 'CLASIFICACION.APROBAR' : 'CATALOGO.EDITAR');
         return transaccion(fn() => sol_resolver(db(), (int) ($in['id'] ?? 0), !empty($in['aprobar']), is_array($in['ajustes'] ?? null) ? $in['ajustes'] : [],
             (string) ($in['motivo'] ?? ''), $u['id']));
+    }],
+    // aprobación masiva de la clasificación técnica por plantilla (2026-12-11)
+    'clasif_plantilla' => ['GET', function () {
+        requerir_permiso('CLASIFICACION.APROBAR');
+        $tmp = tempnam(sys_get_temp_dir(), 'clf');
+        $nombre = clasif_plantilla(db(), $tmp);
+        header_remove('Content-Type');
+        header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        header('Content-Disposition: attachment; filename="' . $nombre . '"');
+        header('Content-Length: ' . filesize($tmp));
+        readfile($tmp);
+        unlink($tmp);
+        exit;
+    }],
+    'clasif_excel' => ['POST', function () {
+        $u = requerir_permiso('CLASIFICACION.APROBAR');
+        $a = $_FILES['archivo'] ?? [];
+        if (($a['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || !is_uploaded_file($a['tmp_name'] ?? '')) throw new ErrorApi('No se recibió el archivo.', 422);
+        if (strtolower(pathinfo((string) $a['name'], PATHINFO_EXTENSION)) !== 'xlsx') throw new ErrorApi('Use un archivo .xlsx (la plantilla descargada).', 422);
+        if ($a['size'] > 30 * 1024 * 1024) throw new ErrorApi('El archivo supera 30 MB.', 413);
+        $aplicar = ($_POST['modo'] ?? '') === 'aplicar';
+        $fn = fn() => clasif_procesar_excel(db(), $a['tmp_name'], basename((string) $a['name']), $u['id'], $aplicar);
+        return $aplicar ? transaccion($fn) : $fn();
+    }],
+    'sol_resolver_bloque' => ['POST', function () {
+        $u = requerir_permiso('CLASIFICACION.APROBAR');
+        $in = entrada();
+        // todas: todas las clasificaciones pendientes (el panel muestra hasta 500)
+        $ids = !empty($in['todas']) ? db()->query("SELECT id FROM proc_aprobacion WHERE tipo = 'CLASIF_TECNICA' AND estado = 'PENDIENTE'")->fetchAll(PDO::FETCH_COLUMN) : (array) ($in['ids'] ?? []);
+        return transaccion(fn() => sol_resolver_bloque(db(), $ids, !empty($in['aprobar']), (string) ($in['motivo'] ?? ''), $u['id']));
     }],
     'nt_repetir_lineas' => ['POST', function () {
         $u = requerir_permiso('NT.GESTIONAR');
@@ -683,6 +758,7 @@ $acciones = [
         if (!array_intersect(['CATALOGO.EDITAR', 'PRODUCTO.CREAR'], permisos_de((int) $u['id']))) throw new ErrorApi('No tiene permiso para esta acción (CATALOGO.EDITAR).', 403);
         return molecula_sugerencias(db()) + [
             'rechazos' => molecula_rechazos(db()),
+            'clasif_rechazos' => molecula_clasif_rechazos(db()),
             'siguiente_laboratorio' => siguiente_codigo(db(), 'laboratorio'),
             'siguiente_presentacion' => siguiente_codigo(db(), 'presentacion'),
             'siguiente_medicar' => siguiente_codigo_medicar(db()),
@@ -715,9 +791,11 @@ $acciones = [
         return ['valor' => transaccion(fn() => lista_valor_guardar(db(), entrada(), $u['id']))];
     }],
     'catalogo_plantilla' => ['GET', function () {
-        requerir_permiso('CATALOGO.EDITAR');
+        $soloSin = ($_GET['solo'] ?? '') === 'sin_clasificacion' && ($_GET['tipo'] ?? '') === 'molecula'; // solo el COD GEN (no otros catálogos)
+        // la lista de COD GEN sin clasificación también la descarga el químico farmacéutico (para revisar); cargarla sigue siendo del Administrador
+        if ($soloSin && in_array('CLASIFICACION.APROBAR', permisos_de(requerir_login()['id']), true)) {} else requerir_permiso('CATALOGO.EDITAR');
         $tmp = tempnam(sys_get_temp_dir(), 'cat');
-        $nombre = catalogo_plantilla(db(), (string) ($_GET['tipo'] ?? ''), $tmp);
+        $nombre = catalogo_plantilla(db(), (string) ($_GET['tipo'] ?? ''), $tmp, $soloSin);
         header_remove('Content-Type');
         header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
         header('Content-Disposition: attachment; filename="' . $nombre . '"');
@@ -940,6 +1018,8 @@ $acciones = [
             'perfiles' => $pdo->query('SELECT id, codigo, nombre, descripcion, activo FROM seg_perfil ORDER BY id')->fetchAll(),
             'asignados'=> $pdo->query('SELECT pp.perfil_id, pe.codigo FROM seg_perfil_permiso pp JOIN seg_permiso pe ON pe.id = pp.permiso_id')->fetchAll(),
             'solo_admin' => PERMISOS_SOLO_ADMIN,
+            // permisos que no se pueden marcar en cada perfil (2026-12-11)
+            'bloqueados' => array_column(array_map(fn($p) => [$p['codigo'], permisos_bloqueados((string) $p['codigo'])], $pdo->query('SELECT codigo FROM seg_perfil')->fetchAll()), 1, 0),
         ];
     }],
     'perfil_permisos_guardar' => ['POST', function () {
@@ -959,8 +1039,8 @@ $acciones = [
         }
         $ids = $pdo->query('SELECT codigo, id FROM seg_permiso')->fetchAll(PDO::FETCH_KEY_PAIR);
         foreach ($nuevos as $p) if (!isset($ids[$p])) throw new ErrorApi("Permiso no válido: $p", 422);
-        if ($codigo !== 'ADMIN' && ($prohibidos = array_intersect($nuevos, PERMISOS_SOLO_ADMIN))) {
-            throw new ErrorApi('Estos permisos son exclusivos del Administrador: ' . implode(', ', $prohibidos), 422);
+        if ($prohibidos = array_intersect($nuevos, permisos_bloqueados((string) $codigo))) {
+            throw new ErrorApi(($codigo === 'ADMIN_JR' ? 'El Administrador junior no puede tener: ' : 'Estos permisos son exclusivos del Administrador: ') . implode(', ', $prohibidos), 422);
         }
         $st = $pdo->prepare('SELECT pe.codigo FROM seg_perfil_permiso pp JOIN seg_permiso pe ON pe.id = pp.permiso_id WHERE pp.perfil_id = ?');
         $st->execute([$pid]);

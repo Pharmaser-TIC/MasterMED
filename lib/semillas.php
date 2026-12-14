@@ -35,6 +35,8 @@ function semilla_seguridad(PDO $pdo): void {
         ['SEGURIDAD',    'PERFIL.ASIGNAR',            'Asignar perfiles a usuarios'],
         ['PARAMETROS',   'PARAMETRO.ADMINISTRAR',     'Administrar parametrizaciones y catálogos'],
         ['PARAMETROS',   'CATALOGO.EDITAR',           'Crear y editar laboratorios, presentaciones y COD GEN'],
+        // (2026-12-11) el químico farmacéutico (y el Administrador) aprueba la clasificación técnica del COD GEN: tipo de riesgo DM y gestión Bodega / SAF
+        ['PARAMETROS',   'CLASIFICACION.APROBAR',     'Aprobar la clasificación técnica del COD GEN (tipo de riesgo DM y gestión Bodega / SAF)'],
         ['AUDITORIA',    'AUDITORIA.CONSULTAR',       'Consultar auditoría'],
         ['CORRECCIONES', 'CORRECCION.CONSULTAR',      'Consultar las correcciones de SIESA y MEDICAR'],
         ['CORRECCIONES', 'CORRECCION.GESTIONAR',      'Revisar SIESA y MEDICAR y descargar los archivos de corrección'],
@@ -54,7 +56,14 @@ function semilla_seguridad(PDO $pdo): void {
         'ADMIN'    => ['Administrador', 'Administración y parametrización',
             ['PRODUCTO.CREAR', 'PRODUCTO.CONSULTAR', 'PRODUCTO.DESCARGAR', 'NT.CONSULTAR', 'NT.DESCARGAR', 'NT.GESTIONAR', 'PRECIO.VER',
              'PRECIO.ASIGNAR', 'PRECIO.APROBAR_EXCEPCION', 'BASE.ACTUALIZAR', 'USUARIO.GESTIONAR', 'PERFIL.ASIGNAR',
-             'PARAMETRO.ADMINISTRAR', 'CATALOGO.EDITAR', 'AUDITORIA.CONSULTAR', 'CORRECCION.CONSULTAR', 'CORRECCION.GESTIONAR', 'NT.VER_FUERA_CONTRATO']],
+             'PARAMETRO.ADMINISTRAR', 'CATALOGO.EDITAR', 'AUDITORIA.CONSULTAR', 'CORRECCION.CONSULTAR', 'CORRECCION.GESTIONAR', 'NT.VER_FUERA_CONTRATO', 'CLASIFICACION.APROBAR']],
+        // (2026-12-11) todo lo operativo del Administrador (también sus aprobaciones), sin usuarios, perfiles ni parámetros y sin la clasificación técnica del químico
+        'ADMIN_JR' => ['Administrador junior', 'Todo lo operativo del Administrador y sus aprobaciones; no gestiona usuarios, perfiles ni parámetros ni aprueba la clasificación técnica (químico)',
+            ['PRODUCTO.CREAR', 'PRODUCTO.CONSULTAR', 'PRODUCTO.DESCARGAR', 'NT.CONSULTAR', 'NT.DESCARGAR', 'NT.GESTIONAR', 'PRECIO.VER',
+             'PRECIO.ASIGNAR', 'PRECIO.APROBAR_EXCEPCION', 'BASE.ACTUALIZAR', 'CATALOGO.EDITAR', 'AUDITORIA.CONSULTAR', 'CORRECCION.CONSULTAR', 'CORRECCION.GESTIONAR', 'NT.VER_FUERA_CONTRATO']],
+        // (2026-12-11) aprueba la clasificación técnica del COD GEN; consulta productos, catálogos y la Maestra Tarifaria (sin precios)
+        'QUIMICO'  => ['Químico farmacéutico', 'Aprueba la clasificación técnica del COD GEN (tipo de riesgo DM y gestión Bodega / SAF)',
+            ['PRODUCTO.CONSULTAR', 'NT.CONSULTAR', 'NT.DESCARGAR', 'CLASIFICACION.APROBAR']],
     ];
     foreach ($perfiles as $codigo => [$nombre, $desc, $lista]) {
         $nuevo = insertar_si_no_existe($pdo, 'seg_perfil', ['codigo' => $codigo, 'nombre' => $nombre, 'descripcion' => $desc, 'activo' => 1], ['codigo']);
@@ -305,6 +314,32 @@ function migraciones_datos(PDO $pdo): array {
         'M031_ELIMINAR_A04_NT17' => ['Se eliminan las reglas A04 (reemplazada por E18) y NT17 (COD MUTUAL FINAL eliminado): decisión del usuario, 2026-10-14', function (PDO $pdo) {
             $pdo->exec("DELETE FROM proc_resultado WHERE regla_codigo IN ('A04', 'NT17')");
             $pdo->exec("DELETE FROM proc_regla WHERE codigo IN ('A04', 'NT17')");
+        }],
+        'M045_NT07_NOMBRE' => ['NT07 se llama «CUM no enlazado con la Maestra Mutual Ser» (pedido del usuario, 2026-12-14: el nombre anterior confundía)', function (PDO $pdo) {
+            $pdo->prepare("UPDATE proc_regla SET descripcion = ?, accion_sugerida = ? WHERE codigo = 'NT07'")
+                ->execute(['Maestra Tarifaria: CUM no enlazado con la Maestra Mutual Ser', 'Solicitar a Mutual Ser el enlace del CUM con el COD MUTUAL (o corregir el COD MUTUAL de la línea)']);
+        }],
+        'M044_TIPO_COD_GEN_DESDE_MT' => ['Tipo 714 / 799 de los COD GEN existentes según sus líneas de la Maestra Tarifaria (todas del mismo tipo); en los 714 el riesgo DM vacío queda NO APLICA (pedido del usuario, 2026-12-11)', function (PDO $pdo) {
+            foreach (['auth.php', 'bases.php', 'nota_tecnica.php'] as $lib) require_once __DIR__ . '/' . $lib;
+            $tipos = []; // COD AUF => [714|799 => true], con la misma regla de la Maestra Tarifaria (TIPO PRODUCTO o, si no, por el CUM a facturar)
+            foreach ($pdo->query('SELECT cod_auf, cum_facturar, tipo_producto FROM nt_item') as $r) {
+                $tp = in_array((string) $r['tipo_producto'], ['714', '799'], true) ? (string) $r['tipo_producto'] : nt_tipo_producto((string) $r['cum_facturar']);
+                $tipos[_u($r['cod_auf'])][$tp] = true;
+            }
+            $upd = $pdo->prepare("UPDATE cat_molecula SET tipo_producto = ?, riesgo_dm = CASE WHEN ? = '714' AND (riesgo_dm IS NULL OR riesgo_dm = '') THEN 'NO APLICA' ELSE riesgo_dm END WHERE id = ?");
+            $n = ['714' => 0, '799' => 0]; $mixtos = [];
+            foreach ($pdo->query("SELECT id, cod_gen_audifarma FROM cat_molecula WHERE tipo_producto IS NULL OR tipo_producto = ''")->fetchAll() as $m) {
+                $t = array_keys($tipos[_u($m['cod_gen_audifarma'])] ?? []);
+                if (count($t) === 1) { $upd->execute([$t[0], $t[0], $m['id']]); $n[$t[0]]++; }
+                elseif (count($t) > 1) $mixtos[] = $m['cod_gen_audifarma']; // líneas 714 y 799: se define a mano
+            }
+            auditar(null, 'CORRECCION_DATOS', 'cat_molecula', null, null, ['motivo' => 'M044: tipo 714 / 799 desde la Maestra Tarifaria', 'tipo_714' => $n['714'], 'tipo_799' => $n['799'], 'mixtos_sin_tipo' => $mixtos]);
+        }],
+        'M043_CLASIFICACION_TECNICA' => ['Clasificación técnica del COD GEN (tipo de riesgo DM y gestión Bodega / SAF): la aprueba el químico farmacéutico; el Administrador también puede (pedido del usuario, 2026-12-11)', function (PDO $pdo) {
+            $perm = (int) $pdo->query("SELECT id FROM seg_permiso WHERE codigo = 'CLASIFICACION.APROBAR'")->fetchColumn();
+            $admin = (int) $pdo->query("SELECT id FROM seg_perfil WHERE codigo = 'ADMIN'")->fetchColumn();
+            $ya = $pdo->prepare('SELECT 1 FROM seg_perfil_permiso WHERE perfil_id = ? AND permiso_id = ?'); $ya->execute([$admin, $perm]);
+            if ($perm && $admin && !$ya->fetchColumn()) insertar($pdo, 'seg_perfil_permiso', ['perfil_id' => $admin, 'permiso_id' => $perm]);
         }],
         'M042_COMBINACIONES_SUBPLANES' => ['Combinaciones de subplanes: TRANSFERENCIA DE PENDIENTES es solo validación de MEDICAR y se retiran las líneas EVENTO de los POS que van por CAPITA o EVENTO SAS (NT32) (pedido del usuario, 2026-11-20)', function (PDO $pdo) {
             $pdo->exec("UPDATE cat_subplan SET clasificacion = 'VALIDACION', fuente = NULL WHERE UPPER(nombre) LIKE 'TRANSFERENCIA DE PENDIENTES%'");
@@ -591,7 +626,7 @@ function semilla_reglas(PDO $pdo): void {
         ['NT04', 'Maestra Tarifaria: precio vacío o igual a 1 (el precio 1 lo puede aprobar el Administrador)', 'ERROR', 'Maestra Tarifaria', 'Digitar el precio o aprobar la excepción de precio 1'],
         ['NT05', 'Maestra Tarifaria: el CUM no está enlazado con ese COD MUTUAL',               'ERROR',  'Maestra Mutual Ser',    'Corregir el código o solicitar el enlace'],
         ['NT06', 'Maestra Tarifaria: sin COD MUTUAL',                                           'ERROR',  'Maestra Tarifaria',          'Asignar el código Mutual'],
-        ['NT07', 'Maestra Tarifaria: el CUM no está enlazado con ningún código (agregar)',      'ALERTA', 'Maestra Mutual Ser',    'Solicitar el enlace del CUM'],
+        ['NT07', 'Maestra Tarifaria: CUM no enlazado con la Maestra Mutual Ser', 'ALERTA', 'Maestra Mutual Ser', 'Solicitar a Mutual Ser el enlace del CUM con el COD MUTUAL (o corregir el COD MUTUAL de la línea)'],
         ['NT10', 'Maestra Tarifaria: CUM no encontrado en INVIMA', 'ALERTA', 'INVIMA', 'Completar el registro sanitario y su estado en la Maestra Tarifaria o validar el CUM a mano'],
         ['NT11', 'Maestra Tarifaria: CUM activo con registro no vigente y la línea sigue activa en la Maestra Tarifaria', 'ERROR', 'INVIMA', 'Inactivar en la Maestra Tarifaria (Inconsistencias pide luego inactivarlo en SIESA y MEDICAR)'],
         ['NT24', 'Maestra Tarifaria: CUM inactivo con registro vencido y la línea sigue activa en la Maestra Tarifaria', 'ERROR', 'INVIMA', 'Inactivar en la Maestra Tarifaria (Inconsistencias pide luego inactivarlo en SIESA y MEDICAR)'],

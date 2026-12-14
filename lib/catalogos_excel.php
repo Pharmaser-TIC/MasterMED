@@ -30,6 +30,11 @@ function catalogo_excel_definicion(string $tipo): array {
             ['via_administracion',     'VIA DE ADMINISTRACION',  'texto',  100, true],
             ['cadena_frio',            'CADENA DE FRIO',         'lista',  10,  true],
             ['clasificacion_entrega',  'CLASIFICACION DE ENTREGA', 'lista', 40, true], // MTOS DE APLICACION / ALTO COSTO / AMBULATORIO
+            // (2026-12-11) tipo 714 / 799; riesgo DM y gestión obligatorios en los 799 (se valida abajo) y pasan por el químico farmacéutico
+            ['tipo_producto',          'TIPO 714/799',           'lista',  5,   true],
+            ['riesgo_dm',              'TIPOS DE RIESGOS DM',    'lista',  20,  false],
+            ['gestion_bodega',         'GESTION BODEGA O SAF',   'lista',  30,  false],
+            ['excepcion_upc',          'EXCEPCION UPC (NOTA)',   'texto',  300, false], // solo para POS Y NO POS (2026-12-11)
             ['activo',                 'ACTIVO',                 'activo', 2,   false],
         ]],
         'laboratorio' => ['tabla' => 'cat_laboratorio', 'llave' => 'codigo', 'hoja' => 'LABORATORIOS', 'campos' => [
@@ -53,17 +58,20 @@ function _enc(string $v): string {
 }
 
 /** Plantilla = catálogo completo actual, listo para corregir y volver a cargar. */
-function catalogo_plantilla(PDO $pdo, string $tipo, string $destino): string {
+function catalogo_plantilla(PDO $pdo, string $tipo, string $destino, bool $soloSinClasif = false): string {
     $d = catalogo_excel_definicion($tipo);
     $cols = array_column($d['campos'], 0);
-    $filas = (function () use ($pdo, $d, $cols) {
-        foreach ($pdo->query('SELECT ' . implode(', ', $cols) . " FROM {$d['tabla']} ORDER BY {$d['llave']}") as $f) {
+    // (2026-12-11) solo los COD GEN sin clasificación técnica (alerta del Inicio): primero los insumos, que la tienen obligatoria
+    $sinClasif = $soloSinClasif && $tipo === 'molecula';
+    $sql = 'SELECT ' . implode(', ', $cols) . " FROM {$d['tabla']}" . ($sinClasif ? ' WHERE ' . MOLECULA_SIN_CLASIF_SQL . " ORDER BY CASE tipo_producto WHEN '799' THEN 0 WHEN '714' THEN 2 ELSE 1 END, {$d['llave']}" : " ORDER BY {$d['llave']}");
+    $filas = (function () use ($pdo, $sql) {
+        foreach ($pdo->query($sql) as $f) {
             if (isset($f['activo'])) $f['activo'] = (int) $f['activo'] ? 'SI' : 'NO';
             yield array_map(fn($v) => $v === null ? null : (string) $v, array_values($f)); // todo como texto: conserva '002'
         }
     })();
     XlsxWriter::guardar($destino, [['nombre' => $d['hoja'], 'encabezados' => array_column($d['campos'], 1), 'filas' => $filas]]);
-    return 'PLANTILLA_' . $d['hoja'] . '_' . date('Ymd') . '.xlsx';
+    return 'PLANTILLA_' . $d['hoja'] . ($sinClasif ? '_SIN_CLASIFICACION' : '') . '_' . date('Ymd') . '.xlsx';
 }
 
 /**
@@ -175,7 +183,7 @@ function catalogo_procesar_excel(PDO $pdo, string $tipo, string $ruta, string $n
                     elseif (!preg_match('/[\p{L}\p{N}]/u', $v)) $motivo = 'Valor sin letras ni números. Si el dato no aplica, escriba NO APLICA.';
                     break;
                 case 'entero': $v = codigo_excel($v); if (!preg_match('/^\d{1,' . $max . '}$/', $v)) $motivo = 'Debe ser un número entero.'; break;
-                case 'lista': $v = normalizar_lista($v); if (!in_array($v, $listas[$col], true)) $motivo = 'Valor no permitido. Use: ' . implode(', ', $listas[$col]); break;
+                case 'lista': $v = $col === 'tipo_producto' ? codigo_excel($v) : normalizar_lista($v); if (!in_array($v, $listas[$col], true)) $motivo = 'Valor no permitido. Use: ' . implode(', ', $listas[$col]); break;
                 case 'activo': $v = normalizar_texto($v); if (!in_array($v, ['SI', 'NO'], true)) $motivo = 'Use SI o NO.'; $v = $v === 'SI' ? 1 : 0; break;
                 case 'unidad_orden': $v = normalizar_texto($v); if (!preg_match('/^[A-Z0-9]{2,10}$/', $v)) $motivo = '2 a 10 letras o números, sin espacios.'; break;
                 case 'solo_crear':
@@ -195,6 +203,14 @@ function catalogo_procesar_excel(PDO $pdo, string $tipo, string $ruta, string $n
             $nuevo[$col] = $v;
         }
         if (!$filaOk) continue;
+        // tipo / riesgo DM / gestión (2026-12-11): 714 sin riesgo → NO APLICA; 799 → riesgo y gestión obligatorios (con lo que ya tiene el registro)
+        if ($tipo === 'molecula' && (!$existente || array_intersect_key($nuevo, array_flip(['tipo_producto', 'riesgo_dm', 'gestion_bodega'])))) {
+            $fin = fn($k) => (string) ($nuevo[$k] ?? ($existente[$k] ?? ''));
+            try {
+                [, $riesgoFin] = molecula_reglas_dm($fin('tipo_producto'), $fin('riesgo_dm'), $fin('gestion_bodega'), false);
+                if ($riesgoFin !== $fin('riesgo_dm')) $nuevo['riesgo_dm'] = $riesgoFin;
+            } catch (ErrorApi $x) { $err($num, 'TIPOS DE RIESGOS DM / GESTION BODEGA O SAF', $fin('tipo_producto'), $x->getMessage()); continue; }
+        }
         // COD GEN existente al que se le cambia el código Medicar por uno que ya tiene otro: error
         if ($tipo === 'molecula' && $existente && isset($nuevo['codigo_medicar']) && (string) $nuevo['codigo_medicar'] !== (string) $existente['codigo_medicar']) {
             $otros = array_values(array_filter($porMedicar[(string) $nuevo['codigo_medicar']] ?? [], fn($k) => $k !== mb_strtoupper($existente['cod_gen_audifarma'])));
@@ -234,6 +250,13 @@ function catalogo_procesar_excel(PDO $pdo, string $tipo, string $ruta, string $n
         }
     }
 
+    // clasificación técnica que cambia: queda pendiente del químico farmacéutico (2026-12-11)
+    $clasif = 0;
+    if ($tipo === 'molecula') {
+        foreach ($cambios as $c) if (array_intersect_key($c['campos'], array_flip(MOLECULA_CLASIF_TECNICA))) $clasif++;
+        foreach ($nuevos as $c) if (array_intersect_key($c['campos'], array_flip(MOLECULA_CLASIF_TECNICA))) $clasif++;
+        if ($clasif) $avisos[] = "$clasif COD GEN quedarán con la clasificación técnica (tipo de riesgo DM / gestión Bodega o SAF) pendiente de aprobación del químico farmacéutico.";
+    }
     $resultado = [
         'archivo' => $nombreArchivo, 'hoja' => $hoja,
         'resumen' => ['filas' => count($filas), 'sin_cambios' => $sinCambios, 'actualizar' => count($cambios), 'nuevos' => count($nuevos),
@@ -258,11 +281,13 @@ function catalogo_procesar_excel(PDO $pdo, string $tipo, string $ruta, string $n
             if (!empty($c['correccion_codigo'])) molecula_corregir_codigo($pdo, $antes, mb_strtoupper((string) $valores['cod_gen_audifarma']));
             $pdo->prepare("UPDATE {$d['tabla']} SET $set WHERE id = ?")->execute([...array_values($valores), $c['id']]);
             auditar($usuarioId, 'CATALOGO_EXCEL_EDITAR', $d['tabla'], $c['id'], $antes, $valores);
+            if ($tipo === 'molecula') molecula_clasif_pedir($pdo, $antes, _fila($pdo, 'cat_molecula', (int) $c['id']), $usuarioId);
         }
         foreach ($nuevos as $n) {
             $fila = [$d['llave'] => $n['llave']] + $n['campos'] + ['actualizado_en' => ahora()];
             $id = insertar($pdo, $d['tabla'], $fila);
             auditar($usuarioId, 'CATALOGO_EXCEL_CREAR', $d['tabla'], $id, null, $fila);
+            if ($tipo === 'molecula') molecula_clasif_pedir($pdo, null, _fila($pdo, 'cat_molecula', (int) $id), $usuarioId);
         }
         auditar($usuarioId, 'CATALOGO_EXCEL_CARGUE', $d['tabla'], null, null, [
             'archivo' => $nombreArchivo, 'hash' => hash_file('sha256', $ruta), 'actualizados' => count($cambios), 'nuevos' => count($nuevos),

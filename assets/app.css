@@ -255,6 +255,8 @@ dialog.ancho { width: min(820px, calc(100vw - 32px)); }
 
 .nt-tabla-lineas { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 13px; }
 .nt-tabla-lineas th, .nt-tabla-lineas td { border-bottom: 1px solid var(--borde); padding: 6px; text-align: left; vertical-align: top; }
+.nt-tabla-lineas th.num, .nt-tabla-lineas td.num { text-align: right; white-space: nowrap; }
+.ok-txt { color: var(--ok); font-weight: 600; }
 
 /* ---------- Fase 10: menú con íconos, encabezado y Centro de control */
 .ico { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
@@ -280,6 +282,20 @@ a.kpi2:hover { border-color: var(--primario); transform: translateY(-1px); }
 .t-azul .kpi-icono { background: var(--primario-claro); } .t-azul .kpi-icono svg { stroke: var(--primario); } .t-azul .valor { color: var(--primario); }
 .t-verde .kpi-icono { background: var(--ok-fondo); } .t-verde .kpi-icono svg { stroke: var(--ok); } .t-verde .valor { color: var(--ok); }
 .t-morado .kpi-icono { background: #efeafd; } .t-morado .kpi-icono svg { stroke: #6a4fc9; } .t-morado .valor { color: #4b36a3; }
+/* Indicadores de carga (2026-12-14): barra arriba mientras hay consultas al servidor y «Cargando…» al abrir una página */
+.carga-global { position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 10000; overflow: hidden; pointer-events: none; }
+.carga-global .carga-barra { position: absolute; top: 0; height: 100%; width: 35%; background: var(--acento); border-radius: 2px; animation: cargaBarra 1.1s ease-in-out infinite; }
+@keyframes cargaBarra { 0% { left: -35%; } 100% { left: 100%; } }
+.cargando-pagina { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 48px 16px; color: var(--suave); font-size: 14px;
+  opacity: 0; animation: aparecerCarga .2s ease .15s forwards; } /* solo si tarda: no parpadea en las páginas rápidas */
+.girador { width: 24px; height: 24px; border: 3px solid var(--primario-claro); border-top-color: var(--primario); border-radius: 50%; animation: girar .8s linear infinite; flex: none; }
+@keyframes girar { to { transform: rotate(360deg); } }
+@keyframes aparecerCarga { to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .carga-global .carga-barra, .girador { animation-duration: 2.4s; } }
+.kpi-clic { cursor: pointer; }
+/* producto creado inactivo (2026-12-14) */
+tr.fila-inactiva td { color: var(--suave); background: #f7f8fa; }
+.kpi-clic:hover, .kpi-clic:focus-visible { border-color: var(--primario); outline: none; }
 .t-naranja .kpi-icono { background: var(--acento-fondo); } .t-naranja .kpi-icono svg { stroke: var(--acento); } .t-naranja .valor { color: var(--acento-osc); }
 .tablero { display: grid; gap: 16px; grid-template-columns: minmax(0, 2.1fr) minmax(280px, 1fr); align-items: start; }
 .tablero-lado { display: grid; gap: 16px; }
@@ -316,6 +332,7 @@ a.kpi2:hover { border-color: var(--primario); transform: translateY(-1px); }
 .kpi2 .valor { font-size: 24px; }
 .kpi2 .etq { line-height: 1.25; }
 .kpi-pie { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kpi-clic .kpi-pie { white-space: normal; } /* alertas del COD GEN (2026-12-11): el desglose puede ir en dos líneas */
 .kpi2 > div { min-width: 0; }
 .accion-rapida { padding: 10px 6px; }
 
@@ -434,7 +451,9 @@ dialog.muy-ancho { width: min(1180px, calc(100vw - 32px)); }
 .tabla-crear thead tr:first-child th:nth-child(6) { width: 10%; }
 .tabla-crear thead tr:first-child th:nth-child(7) { width: 112px; }
 .tabla-crear thead tr:first-child th:nth-child(8) { width: 13%; }
-.tabla-crear thead tr:first-child th:nth-child(9) { width: 76px; }
+.tabla-crear thead tr:first-child th:nth-child(9) { width: 96px; } /* Precio (2026-11-26) */
+.tabla-crear thead tr:first-child th:nth-child(10) { width: 76px; }
+.tabla-crear td.num { text-align: right; }
 .tabla-crear .col-desc { min-width: 0; max-width: none; }
 .tabla-crear .desc-linea, .tabla-crear .motivo-corto { max-width: 100%; }
 .tabla-crear .filtro-btn { min-width: 0; max-width: 100%; }
@@ -449,7 +468,8 @@ dialog.muy-ancho { width: min(1180px, calc(100vw - 32px)); }
 .tabla-crear.con-check thead tr:first-child th:nth-child(7) { width: 10%; }
 .tabla-crear.con-check thead tr:first-child th:nth-child(8) { width: 112px; }
 .tabla-crear.con-check thead tr:first-child th:nth-child(9) { width: 13%; }
-.tabla-crear.con-check thead tr:first-child th:nth-child(10) { width: 76px; }
+.tabla-crear.con-check thead tr:first-child th:nth-child(10) { width: 96px; }
+.tabla-crear.con-check thead tr:first-child th:nth-child(11) { width: 76px; }
 .tabla-crear.con-check thead tr:first-child th:nth-child(1) { width: 34px; text-align: center; }
 .tabla-crear.con-check thead tr:first-child th:nth-child(4) { width: auto; }
 .tabla-crear .col-check { text-align: center; }

@@ -196,11 +196,72 @@ function presentacion_guardar(PDO $pdo, array $in, int $usuarioId): array {
 
 // ------------------------------------------------------------------ COD GEN (moléculas)
 const MOLECULA_LISTAS = [
-    'pos_no_pos'  => ['POS', 'NO POS', 'ASIGNAR'],
+    'pos_no_pos'  => ['POS', 'NO POS', 'ASIGNAR', 'POS Y NO POS'], // POS Y NO POS: excepción a la financiación de la UPC (2026-12-11)
     'cadena_frio' => ['SI', 'NO', 'NO APLICA'],
     // Clasificación de entrega (2026-11-05): obligatoria al crear; los COD GEN que ya existían pueden quedar vacíos hasta asignarla
     'clasificacion_entrega' => ['MTOS DE APLICACION', 'ALTO COSTO', 'AMBULATORIO'],
+    // (2026-12-11) tipo 714 (medicamentos) / 799 (insumos); riesgo DM y gestión Bodega / SAF obligatorios en los 799
+    'tipo_producto'  => ['714', '799'],
+    'riesgo_dm'      => ['I', 'IIA', 'IIB', 'III', 'NO APLICA'],
+    'gestion_bodega' => ['BODEGA', 'SAF', 'TODOS LOS EF'],
 ];
+/** Campos de lista del COD GEN que pueden quedar vacíos en los registros que ya existían (se completan por la planilla). */
+const MOLECULA_LISTAS_OPCIONALES = ['clasificacion_entrega', 'tipo_producto', 'riesgo_dm', 'gestion_bodega'];
+
+/**
+ * Reglas de tipo / riesgo DM / gestión (2026-12-11), con los valores ya normalizados ('' = vacío). Devuelve los valores finales:
+ * 714 sin riesgo → NO APLICA; 799 → riesgo DM y gestión obligatorios. $nuevo: COD GEN que se crea (el tipo es obligatorio).
+ */
+function molecula_reglas_dm(string $tipo, string $riesgo, string $gestion, bool $nuevo): array {
+    if ($tipo === '' && $nuevo) throw new ErrorApi('Indique el tipo del COD GEN: 714 (medicamentos) o 799 (insumos).', 422);
+    if ($tipo === '714' && $riesgo === '') $riesgo = 'NO APLICA';
+    if ($tipo === '799') {
+        $falta = array_keys(array_filter(['el tipo de riesgo DM' => $riesgo, 'la gestión Bodega o SAF' => $gestion], fn($v) => $v === ''));
+        if ($falta) throw new ErrorApi('Es un insumo (799): diligencie ' . implode(' y ', $falta) . '.', 422);
+    }
+    return [$tipo, $riesgo, $gestion];
+}
+
+/** COD GEN activos a los que les falta la clasificación técnica (2026-12-11): tipo, riesgo DM o gestión Bodega / SAF en blanco. */
+const MOLECULA_SIN_CLASIF_SQL = "activo = 1 AND (tipo_producto IS NULL OR tipo_producto = '' OR riesgo_dm IS NULL OR riesgo_dm = '' OR gestion_bodega IS NULL OR gestion_bodega = '')";
+
+/** Alertas del Inicio (pedido del usuario, 2026-12-11): pendientes del químico y COD GEN sin clasificación técnica. */
+function molecula_clasif_resumen(PDO $pdo): array {
+    $n = fn(string $sql) => (int) $pdo->query($sql)->fetchColumn();
+    $vacio = fn(string $c) => "($c IS NULL OR $c = '')";
+    return [
+        'pendientes' => $n("SELECT COUNT(*) FROM proc_aprobacion WHERE tipo = 'CLASIF_TECNICA' AND estado = 'PENDIENTE'"),
+        'rechazadas' => $n("SELECT COUNT(*) FROM cat_molecula WHERE activo = 1 AND clasif_aprobacion = 'RECHAZADO'"),
+        'sin_clasificacion' => $n('SELECT COUNT(*) FROM cat_molecula WHERE ' . MOLECULA_SIN_CLASIF_SQL),
+        'insumos' => $n("SELECT COUNT(*) FROM cat_molecula WHERE activo = 1 AND tipo_producto = '799' AND ({$vacio('riesgo_dm')} OR {$vacio('gestion_bodega')})"),
+        'medicamentos' => $n("SELECT COUNT(*) FROM cat_molecula WHERE activo = 1 AND tipo_producto = '714' AND ({$vacio('riesgo_dm')} OR {$vacio('gestion_bodega')})"),
+        'sin_tipo' => $n("SELECT COUNT(*) FROM cat_molecula WHERE activo = 1 AND {$vacio('tipo_producto')}"),
+    ];
+}
+
+/** Campos de la clasificación técnica del COD GEN que aprueba el químico farmacéutico (pedido del usuario, 2026-12-11). */
+const MOLECULA_CLASIF_TECNICA = ['riesgo_dm', 'gestion_bodega'];
+
+/**
+ * Si cambió la clasificación técnica (tipo de riesgo DM o gestión Bodega / SAF), queda PENDIENTE de aprobación del químico farmacéutico
+ * (aprobación CLASIF_TECNICA), lo cambie quien lo cambie: formulario, Crear productos, Administrador o planilla. El riesgo NO APLICA que
+ * se pone solo en un 714 sin gestión no se pide (no hay nada que clasificar). $antes null = COD GEN nuevo.
+ */
+function molecula_clasif_pedir(PDO $pdo, ?array $antes, array $despues, int $usuarioId, ?int $itemId = null): bool {
+    $v = fn(?array $f, string $k) => trim((string) ($f[$k] ?? ''));
+    $cambio = false;
+    foreach (MOLECULA_CLASIF_TECNICA as $k) if (mb_strtoupper($v($antes, $k)) !== mb_strtoupper($v($despues, $k))) $cambio = true;
+    if (!$cambio) return false;
+    $sinAntes = $v($antes, 'riesgo_dm') === '' && $v($antes, 'gestion_bodega') === '';
+    if ($sinAntes && $v($despues, 'gestion_bodega') === '' && in_array($v($despues, 'riesgo_dm'), ['', 'NO APLICA'], true)) return false;
+    if (!function_exists('_sol_pedir')) require_once __DIR__ . '/solicitudes.php';
+    $cod = mb_strtoupper($v($despues, 'cod_gen_audifarma'));
+    $pdo->prepare("UPDATE cat_molecula SET clasif_aprobacion = 'PENDIENTE' WHERE id = ?")->execute([$despues['id']]);
+    _sol_pedir($pdo, $itemId, 'CLASIF_TECNICA', $cod, ['cod_gen_audifarma' => $cod, 'descripcion_general' => $despues['descripcion_general'] ?? null,
+        'tipo_producto' => $despues['tipo_producto'] ?? null, 'riesgo_dm' => $v($despues, 'riesgo_dm') ?: null, 'gestion_bodega' => $v($despues, 'gestion_bodega') ?: null,
+        '_antes' => ['riesgo_dm' => $v($antes, 'riesgo_dm') ?: null, 'gestion_bodega' => $v($antes, 'gestion_bodega') ?: null]], $usuarioId);
+    return true;
+}
 /** Valor de lista comparable: mayúsculas, sin tildes ni espacios repetidos («Mtos de Aplicación» = MTOS DE APLICACION). */
 function normalizar_lista(?string $v): string {
     return strtr(normalizar_texto($v), ['Á' => 'A', 'É' => 'E', 'Í' => 'I', 'Ó' => 'O', 'Ú' => 'U']);
@@ -261,6 +322,10 @@ function molecula_guardar(PDO $pdo, array $in, int $usuarioId): array {
         'pos_no_pos'             => normalizar_texto($in['pos_no_pos'] ?? ''),
         'cadena_frio'            => normalizar_texto($in['cadena_frio'] ?? ''),
         'clasificacion_entrega'  => normalizar_lista($in['clasificacion_entrega'] ?? ''),
+        'tipo_producto'          => preg_replace('/\.0+$/', '', trim((string) ($in['tipo_producto'] ?? ''))), // 799 o 799.0 (Excel)
+        'riesgo_dm'              => normalizar_lista($in['riesgo_dm'] ?? ''),
+        'gestion_bodega'         => normalizar_lista($in['gestion_bodega'] ?? ''),
+        'excepcion_upc'          => mb_substr(normalizar_texto($in['excepcion_upc'] ?? ''), 0, 300),
         'cantidad_tope'          => trim((string) ($in['cantidad_tope'] ?? '')),
         'activo'                 => !empty($in['activo']) ? 1 : 0,
         'actualizado_en'         => ahora(),
@@ -275,14 +340,23 @@ function molecula_guardar(PDO $pdo, array $in, int $usuarioId): array {
     }
     // El código Medicar es el COD_MOLECULA del código de producto: debe ser numérico.
     if (!preg_match('/^\d{1,10}$/', $datos['codigo_medicar'])) throw new ErrorApi('El código Medicar (COD_GEN_SIESA) es obligatorio y numérico.', 422);
+    // quien no envía los campos nuevos (p.ej. datos guardados antes del cambio) conserva los actuales
+    $prev = $id ? _fila($pdo, 'cat_molecula', $id) : null;
+    if ($prev) foreach (['tipo_producto', 'riesgo_dm', 'gestion_bodega', 'excepcion_upc'] as $k) if (!array_key_exists($k, $in)) $datos[$k] = (string) ($prev[$k] ?? '');
+    // reglas de tipo / riesgo DM / gestión: al crear, o si cambia alguno de los tres. Un COD GEN que ya existía (p.ej. un 799 de la migración M044
+    // sin riesgo ni gestión) se puede seguir editando en lo demás sin que se le exijan (revisión antes de producción, 2026-12-14)
+    $cambiaDm = !$prev || array_filter(['tipo_producto', 'riesgo_dm', 'gestion_bodega'], fn($k) => mb_strtoupper(trim((string) $datos[$k])) !== mb_strtoupper(trim((string) ($prev[$k] ?? ''))));
+    if ($cambiaDm) [$datos['tipo_producto'], $datos['riesgo_dm'], $datos['gestion_bodega']] = molecula_reglas_dm($datos['tipo_producto'], $datos['riesgo_dm'], $datos['gestion_bodega'], !$id);
     foreach (MOLECULA_LISTAS as $campo => $validos) {
-        if ($campo === 'clasificacion_entrega' && $datos[$campo] === '') {
-            if (!$id) throw new ErrorApi('Asigne la clasificación de entrega: ' . implode(', ', $validos) . '.', 422);
-            $datos[$campo] = null; // COD GEN que ya existía sin clasificación: puede seguir vacío
+        if (in_array($campo, MOLECULA_LISTAS_OPCIONALES, true) && $datos[$campo] === '') {
+            if (!$id && $campo === 'clasificacion_entrega') throw new ErrorApi('Asigne la clasificación de entrega: ' . implode(', ', $validos) . '.', 422);
+            $datos[$campo] = null; // COD GEN que ya existía sin el dato (o 714 sin gestión): puede seguir vacío
             continue;
         }
         if (!in_array($datos[$campo], $validos, true)) throw new ErrorApi("Valor no permitido en $campo. Use: " . implode(', ', $validos), 422);
     }
+    // la nota de la excepción UPC solo aplica a «POS Y NO POS»
+    $datos['excepcion_upc'] = $datos['pos_no_pos'] === 'POS Y NO POS' && $datos['excepcion_upc'] !== '' ? $datos['excepcion_upc'] : null;
     if ($datos['cantidad_tope'] !== '' && !preg_match('/^\d{1,6}$/', $datos['cantidad_tope'])) throw new ErrorApi('La cantidad tope debe ser un número entero.', 422);
 
     if ($id) {
@@ -314,6 +388,11 @@ function molecula_guardar(PDO $pdo, array $in, int $usuarioId): array {
     $aviso = null;
 
     $despues = _fila($pdo, 'cat_molecula', $id);
+    // clasificación técnica cambiada: pendiente del químico farmacéutico (2026-12-11)
+    if (molecula_clasif_pedir($pdo, $antes, $despues, $usuarioId)) {
+        $despues = _fila($pdo, 'cat_molecula', $id);
+        $aviso = 'La clasificación técnica (tipo de riesgo DM / gestión Bodega o SAF) quedó pendiente de aprobación del químico farmacéutico.';
+    }
     auditar($usuarioId, $antes ? 'MOLECULA_EDITAR' : 'MOLECULA_CREAR', 'cat_molecula', $id, $antes, $despues);
     return ['registro' => $despues, 'aviso' => $aviso];
 }

@@ -767,6 +767,19 @@ function esquema_columnas_nuevas(): array {
         // La Maestra Tarifaria manda: si no coinciden con SIESA salen en Inconsistencias; si no coinciden con INVIMA, alerta NT31.
         // Clasificación de entrega del COD GEN (pedido del usuario, 2026-11-05): alimenta la Maestra Tarifaria por COD AUF; no se valida con SIESA ni MEDICAR
         ['cat_molecula',            'clasificacion_entrega', 'VARCHAR(40) NULL'],
+        // Tipo 714 / 799, tipo de riesgo DM y gestión Bodega / SAF del COD GEN (pedido del usuario, 2026-12-11): riesgo y gestión son
+        // obligatorios en los 799 (insumos); alimentan la Maestra Tarifaria por COD AUF
+        ['cat_molecula',            'tipo_producto',        'VARCHAR(5) NULL'],
+        ['cat_molecula',            'riesgo_dm',            'VARCHAR(20) NULL'],
+        ['cat_molecula',            'gestion_bodega',       'VARCHAR(30) NULL'],
+        // aprobación de la clasificación técnica (riesgo DM y gestión) por el químico farmacéutico: NULL = aprobada, PENDIENTE, RECHAZADO
+        ['cat_molecula',            'clasif_aprobacion',    'VARCHAR(12) NULL'],
+        // nota de la excepción UPC «POS Y NO POS» (p.ej. el diagnóstico financiado por la UPC), opcional (2026-12-11)
+        ['cat_molecula',            'excepcion_upc',        'VARCHAR(300) NULL'],
+        // producto creado mal (2026-12-14): se inactiva con motivo, no se borra; el código y el f120_id siguen usados
+        ['prod_producto',           'motivo_inactivo',      'VARCHAR(300) NULL'],
+        ['prod_producto',           'inactivado_por',       'INT NULL'],
+        ['prod_producto',           'inactivado_en',        'DATETIME NULL'],
         // Creado por el usuario de creación y pendiente de aprobación del Administrador (2026-11-11): NULL = aprobado, PENDIENTE, RECHAZADO
         ['cat_molecula',            'aprobacion',           'VARCHAR(12) NULL'],
         ['cat_laboratorio',         'aprobacion',           'VARCHAR(12) NULL'],

@@ -243,7 +243,12 @@ function cor_calcular_medicar(PDO $pdo): array {
     $invima = _cor_invima($pdo);
     $variosAprobados = nt_plu_varios_aprobados($pdo); // CUM aprobados con varios PLU activos
     $out = [];
-    $lineas = nt_calcular($pdo)['filas'];
+    // excepción UPC (2026-12-11): la línea EVENTO «EVENTO POS + EVENTO NO PBS» se valida en cada uno de sus dos subplanes
+    $lineas = [];
+    foreach (nt_calcular($pdo)['filas'] as $l) {
+        $subs = explode(' + ', (string) ($l['subplan'] ?? ''));
+        if (count($subs) > 1) foreach ($subs as $s) $lineas[] = ['subplan' => $s] + $l; else $lineas[] = $l;
+    }
     // Combinaciones de subplanes (decisión del usuario, 2026-11-20). TRANSFERENCIA DE PENDIENTES no es subplán de la Maestra Tarifaria:
     // es un criterio de validación. La llevan los POS que están en el Contrato Evento (línea CAPITA, EVENTO SAS o EVENTO POS); los NO POS no.
     // La línea con NT32 (subplán que no le corresponde) se trata como inactiva: se pide inactivarla en MEDICAR, no crearla.

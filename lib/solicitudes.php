@@ -163,7 +163,9 @@ function _sol_aplicar_propuestas(PDO $pdo, array $items, int $usuarioId): array 
         // COD GEN nuevo (o rechazado con datos corregidos)
         if ($e !== '' && is_array($prop['molecula'] ?? null)) {
             $m = $fila('SELECT * FROM cat_molecula WHERE UPPER(cod_gen_audifarma) = ?', [$e]);
+            // tipo 714 / 799 del COD GEN nuevo: el del producto (INSUMOS Y DISPOSITIVOS MEDICOS = 799; 2026-12-11)
             $datos = $prop['molecula'] + ['cod_gen_audifarma' => $e];
+            if ((string) $i['tipo_medicamento'] !== '') $datos['tipo_producto'] = _u($i['tipo_medicamento']) === 'MEDICAMENTOS' ? '714' : '799';
             $u = _sol_ultima($pdo, 'MOLECULA', $e);
             if ((!$m || $m['aprobacion'] === 'RECHAZADO') && !($m && $u && $u['estado'] === 'RECHAZADA' && _sol_mismos($u['datos'], $datos))) {
                 try {
@@ -173,8 +175,33 @@ function _sol_aplicar_propuestas(PDO $pdo, array $items, int $usuarioId): array 
                 } catch (ErrorApi $x) { $err[$id]['E03'] = $x->getMessage(); }
             }
         }
+        // Clasificación técnica de un COD GEN existente con riesgo DM / gestión en blanco o rechazados (2026-12-11): quien crea la diligencia en el
+        // producto, queda en el COD GEN y la aprueba el químico farmacéutico (el producto espera, A09). Una clasificación aprobada y completa no se toca.
+        if ($e !== '' && is_array($prop['clasif'] ?? null)) {
+            $m = $fila('SELECT * FROM cat_molecula WHERE UPPER(cod_gen_audifarma) = ?', [$e]);
+            $vacia = $m && (trim((string) $m['riesgo_dm']) === '' || trim((string) $m['gestion_bodega']) === '');
+            if ($m && ($vacia || in_array($m['clasif_aprobacion'], ['PENDIENTE', 'RECHAZADO'], true))) {
+                $tipoP = (string) $i['tipo_medicamento'] === '' ? '' : (_u($i['tipo_medicamento']) === 'MEDICAMENTOS' ? '714' : '799');
+                $nuevo = ['tipo_producto' => trim((string) $m['tipo_producto']) ?: $tipoP,
+                    'riesgo_dm' => normalizar_lista($prop['clasif']['riesgo_dm'] ?? '') ?: trim((string) $m['riesgo_dm']),
+                    'gestion_bodega' => normalizar_lista($prop['clasif']['gestion_bodega'] ?? '') ?: trim((string) $m['gestion_bodega'])];
+                try {
+                    foreach (['tipo_producto', 'riesgo_dm', 'gestion_bodega'] as $k) if ($nuevo[$k] !== '' && !in_array($nuevo[$k], MOLECULA_LISTAS[$k], true))
+                        throw new ErrorApi("Valor no permitido en $k. Use: " . implode(', ', MOLECULA_LISTAS[$k]), 422);
+                    [$nuevo['tipo_producto'], $nuevo['riesgo_dm'], $nuevo['gestion_bodega']] = molecula_reglas_dm($nuevo['tipo_producto'], $nuevo['riesgo_dm'], $nuevo['gestion_bodega'], false);
+                    $cambia = array_filter($nuevo, fn($v, $k) => (string) $v !== trim((string) $m[$k]), ARRAY_FILTER_USE_BOTH);
+                    if ($cambia) {
+                        $pdo->prepare('UPDATE cat_molecula SET tipo_producto = ?, riesgo_dm = ?, gestion_bodega = ?, actualizado_en = ? WHERE id = ?')
+                            ->execute([$nuevo['tipo_producto'] ?: null, $nuevo['riesgo_dm'] ?: null, $nuevo['gestion_bodega'] ?: null, ahora(), $m['id']]);
+                        $despues = $fila('SELECT * FROM cat_molecula WHERE id = ?', [$m['id']]);
+                        auditar($usuarioId, 'MOLECULA_EDITAR', 'cat_molecula', (int) $m['id'], array_intersect_key($m, $nuevo), $cambia + ['origen' => 'Crear productos']);
+                        molecula_clasif_pedir($pdo, $m, $despues, $usuarioId, $id);
+                    }
+                } catch (ErrorApi $x) { $err[$id]['E03C'] = $x->getMessage(); }
+            }
+        }
         // POS / NO POS de un COD GEN en «ASIGNAR»: se asigna de una vez; si el Administrador lo rechaza, vuelve a ASIGNAR
-        if ($e !== '' && in_array($prop['asignar_pos'] ?? '', ['POS', 'NO POS'], true)) {
+        if ($e !== '' && in_array($prop['asignar_pos'] ?? '', ['POS', 'NO POS', NT_POS_EXCEPCION], true)) {
             $m = $fila('SELECT * FROM cat_molecula WHERE UPPER(cod_gen_audifarma) = ?', [$e]);
             $datos = ['cod_gen_audifarma' => $e, 'pos_no_pos' => $prop['asignar_pos']];
             $u = _sol_ultima($pdo, 'ASIGNAR_POS', $e);
@@ -222,8 +249,10 @@ function sol_item_guardar(PDO $pdo, int $loteId, array $d, int $usuarioId): int 
     // datos para las aprobaciones (molécula, laboratorio o presentación nuevos; POS / NO POS en ASIGNAR)
     $propuesta = array_filter([
         'molecula'     => is_array($d['molecula_nueva'] ?? null) ? $d['molecula_nueva'] : null,
-        'asignar_pos'  => in_array($d['asignar_pos'] ?? '', ['POS', 'NO POS'], true) ? $d['asignar_pos'] : null,
+        'asignar_pos'  => in_array($d['asignar_pos'] ?? '', ['POS', 'NO POS', NT_POS_EXCEPCION], true) ? $d['asignar_pos'] : null,
         'presentacion' => is_array($d['presentacion_nueva'] ?? null) ? $d['presentacion_nueva'] : null,
+        // riesgo DM / gestión de un COD GEN que ya existe y los tiene en blanco (2026-12-11): quedan en el COD GEN y los aprueba el químico
+        'clasif'       => is_array($d['clasif_cod_gen'] ?? null) ? (array_filter(array_map(fn($v) => trim((string) $v), array_intersect_key($d['clasif_cod_gen'], array_flip(['riesgo_dm', 'gestion_bodega'])))) ?: null) : null,
         'fecha_no_aplica' => $fechaNoAplica ?: null,
         'nt'           => _sol_nt_propuesta($d['nt_propuesta'] ?? null), // precio de las líneas nuevas de la MT (2026-11-11)
     ]);
@@ -274,8 +303,14 @@ function sol_item_eliminar(PDO $pdo, int $loteId, int $itemId, int $usuarioId): 
             $pdo->prepare('UPDATE proc_aprobacion SET lote_item_id = ? WHERE id = ?')->execute([$o, $a['id']]);
             continue;
         }
+        // la clasificación técnica ya quedó en el COD GEN (que sigue existiendo): sigue pendiente del químico, sin producto (2026-12-11)
+        if ($a['tipo'] === 'CLASIF_TECNICA') { $pdo->prepare('UPDATE proc_aprobacion SET lote_item_id = NULL WHERE id = ?')->execute([$a['id']]); continue; }
         $clave = _u($a['clave']);
-        if ($a['tipo'] === 'MOLECULA') $pdo->prepare("DELETE FROM cat_molecula WHERE UPPER(cod_gen_audifarma) = ? AND aprobacion = 'PENDIENTE'")->execute([$clave]);
+        if ($a['tipo'] === 'MOLECULA') {
+            $del = $pdo->prepare("DELETE FROM cat_molecula WHERE UPPER(cod_gen_audifarma) = ? AND aprobacion = 'PENDIENTE'"); $del->execute([$clave]);
+            // el COD GEN se borró: su clasificación técnica pendiente ya no aplica (2026-12-11)
+            if ($del->rowCount()) $pdo->prepare("DELETE FROM proc_aprobacion WHERE tipo = 'CLASIF_TECNICA' AND clave = ? AND estado = 'PENDIENTE'")->execute([$clave]);
+        }
         if ($a['tipo'] === 'LABORATORIO') $pdo->prepare("DELETE FROM cat_laboratorio WHERE UPPER(TRIM(nombre)) = ? AND aprobacion = 'PENDIENTE'")->execute([$clave]);
         if ($a['tipo'] === 'PRESENTACION') $pdo->prepare("DELETE FROM cat_presentacion WHERE UPPER(presentacion_agrupada) = ? AND aprobacion = 'PENDIENTE'")->execute([$clave]);
         if ($a['tipo'] === 'ASIGNAR_POS') $pdo->prepare("UPDATE cat_molecula SET pos_no_pos = 'ASIGNAR', actualizado_en = ? WHERE UPPER(cod_gen_audifarma) = ?")->execute([ahora(), $clave]);
@@ -378,6 +413,18 @@ function sol_subplanes_previstos(PDO $pdo, string $e, string $c, ?string $posNoP
     } elseif (!$out && $c !== '') {
         $out[] = ['subplan' => $evento, 'fuente' => 'Contrato Evento', 'ok' => false, 'nota' => 'El CUM no está en la Maestra Tarifaria: se envía solicitud al Administrador para incluirlo'];
     }
+    // excepción UPC (2026-12-11): con el COD MUTUAL en el Contrato Evento va en EVENTO POS y EVENTO NO PBS (además de CAPITA / EVENTO SAS)
+    // ID MUTUAL: el de la línea EVENTO; si el CUM aún no está en la Maestra Tarifaria, el de la Maestra Mutual (si es uno solo)
+    if (nt_excepcion_upc($posNoPos) && !$mutual && $c !== '') {
+        $st = $pdo->prepare('SELECT DISTINCT UPPER(id_mutual) FROM ref_medicamentos_mutual WHERE carga_id = ? AND cum = ? AND id_mutual IS NOT NULL');
+        $st->execute([_carga_vigente($pdo, 'MEDICAMENTOS_MUTUAL'), $c]);
+        $ids = $st->fetchAll(PDO::FETCH_COLUMN);
+        if (count($ids) === 1) $mutual = $ids[0];
+    }
+    if (nt_excepcion_upc($posNoPos) && $mutual && $q('SELECT 1 FROM ref_contrato_evento WHERE carga_id = ? AND UPPER(id_mutual) = ? ORDER BY id', [_carga_vigente($pdo, 'CONTRATO_EVENTO_22382'), _u($mutual)])) {
+        $out = array_values(array_filter($out, fn($x) => $x['fuente'] !== 'Contrato Evento'));
+        foreach (['EVENTO POS', 'EVENTO NO PBS'] as $s) $out[] = ['subplan' => $s, 'fuente' => 'Contrato Evento (excepción UPC)', 'ok' => true, 'nota' => null];
+    }
     return $out;
 }
 
@@ -416,7 +463,9 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
     foreach ($pdo->query('SELECT id_subplan, nombre, activo FROM cat_subplan') as $s) $subplan[_u($s['nombre'])] = $s;
     $rips = [];
     foreach ($pdo->query('SELECT tabla, codigo, habilitado FROM cat_rips') as $x) $rips[$x['tabla']][_u($x['codigo'])] = (int) $x['habilitado'];
-    $creados = array_fill_keys($pdo->query('SELECT codigo_producto_completo FROM prod_producto')->fetchAll(PDO::FETCH_COLUMN), true);
+    // código ya creado (también si se inactivó: el código no se reutiliza, 2026-12-14)
+    $creados = [];
+    foreach ($pdo->query('SELECT codigo_producto_completo, estado, motivo_inactivo FROM prod_producto') as $r) $creados[$r['codigo_producto_completo']] = $r;
 
     // --- bases (solo lo que corresponde a la solicitud)
     $cs = _carga_vigente($pdo, 'MAESTRO_SIESA');
@@ -433,9 +482,24 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
     foreach ($q('SELECT cod_audifarma, cum FROM ref_evento_sas WHERE carga_id = ? ORDER BY id', [_carga_vigente($pdo, 'LISTADO_EVENTO_SAS')]) as $r) {
         if ((string) $r['cum'] !== '') $sasCum[_u($r['cum'])] = true; else $sasCod[_u($r['cod_audifarma'])] = true;
     }
+    // precios aprobados cuyo producto ya entró al contrato: la línea entra a la Maestra Tarifaria (2026-11-26)
+    _sol_incluir_aprobadas($pdo, $usuarioId);
     // Maestra Tarifaria calculada (estado, motivos, en contrato, precio de cada línea)
     $nt = [];
-    foreach (nt_calcular($pdo, true)['filas'] as $f) if ((int) $f['activo']) $nt[_u($f['cum_facturar']) . '|' . $f['contrato']] = $f;
+    $maxGrupoM = []; // mayor PRECIO FINAL + IVA por contrato y grupo del precio M (COD AUF en CAPITA, COD MUTUAL en EVENTO / EVENTO SAS)
+    foreach (nt_calcular($pdo, true)['filas'] as $f) if ((int) $f['activo']) {
+        $nt[_u($f['cum_facturar']) . '|' . $f['contrato']] = $f;
+        $gk = $f['contrato'] . '|' . _u($f['contrato'] === 'CAPITA' ? $f['cod_auf'] : $f['cod_mutual']);
+        // por línea (no por PLU): el precio final es el mismo en todas las filas de la línea
+        if ($f['precio_final'] !== null && empty($f['plu_de_varios'])) $maxGrupoM[$gk] = max($maxGrupoM[$gk] ?? 0, (float) $f['precio_final']);
+    }
+    // ¿PRECIO CORRECTO - M? que tendrá una línea nueva con el precio propuesto (misma regla de nt_calcular): el mayor del grupo; si ese
+    // supera el precio regulado del COD AUF, la línea conserva su propio precio (pedido del usuario, 2026-11-26: el precio de creación debe coincidir)
+    $mEstimado = function (string $k, string $codAuf, ?string $codMutual, float $precioFinal, ?float $regulado) use ($maxGrupoM): float {
+        $v = max($maxGrupoM[$k . '|' . _u($k === 'CAPITA' ? $codAuf : (string) $codMutual)] ?? 0, $precioFinal);
+        if ($regulado !== null && $v > _nt_peso($regulado) && $precioFinal < $v) $v = $precioFinal;
+        return $v;
+    };
     $desactualizadas = array_values(array_map(fn($b) => $b['nombre'], array_filter(bases_estado_resumen($pdo), fn($b) => $b['desactualizada'])));
     $reglas = $pdo->query('SELECT codigo, base_comparada, accion_sugerida FROM proc_regla')->fetchAll(PDO::FETCH_UNIQUE);
     $inactivas = reglas_inactivas($pdo);                    // una regla inactiva no se aplica
@@ -497,6 +561,19 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
             $add('E17', 'ERROR', 'CATEGORIA PBS (COD GEN)', 'ASIGNAR', 'POS o NO POS', $rx !== null
                 ? "Rechazado por el Administrador: $rx. Elija otra vez POS o NO POS y valide" : 'Elija POS o NO POS: se asigna al validar y lo aprueba el Administrador');
         }
+        // insumo (799) con un COD GEN que tiene el riesgo DM o la gestión en blanco: se diligencian en el producto (2026-12-11)
+        $insumoP = (string) $i['tipo_medicamento'] !== '' && _u($i['tipo_medicamento']) !== 'MEDICAMENTOS';
+        if ($m && ($insumoP || ($m['tipo_producto'] ?? '') === '799') && (trim((string) ($m['riesgo_dm'] ?? '')) === '' || trim((string) ($m['gestion_bodega'] ?? '')) === '')) {
+            $add('E03', 'ERROR', 'CLASIFICACION TECNICA (COD GEN)', trim(($m['riesgo_dm'] ?? '') . ' · ' . ($m['gestion_bodega'] ?? ''), ' ·') ?: '(vacío)', 'Riesgo DM y gestión Bodega o SAF',
+                $errProp[(int) $i['id']]['E03C'] ?? 'Es un insumo: diligencie el tipo de riesgo DM y la gestión Bodega o SAF en el producto (quedan en el COD GEN y los aprueba el químico farmacéutico)');
+        } elseif (isset($errProp[(int) $i['id']]['E03C'])) {
+            $add('E03', 'ERROR', 'CLASIFICACION TECNICA (COD GEN)', null, null, $errProp[(int) $i['id']]['E03C']);
+        }
+        // clasificación técnica (riesgo DM / gestión Bodega o SAF) rechazada por el químico farmacéutico (2026-12-11); mientras está pendiente: A09
+        if ($m && ($m['clasif_aprobacion'] ?? null) === 'RECHAZADO') {
+            $add('E03', 'ERROR', 'CLASIFICACION TECNICA (COD GEN)', trim(($m['riesgo_dm'] ?? '') . ' · ' . ($m['gestion_bodega'] ?? ''), ' ·'), 'Aprobada por el químico farmacéutico',
+                'Rechazada por el químico farmacéutico: ' . ($rechazo('CLASIF_TECNICA', $e) ?? 'sin motivo') . '. Corrija el tipo de riesgo DM o la gestión Bodega / SAF en el catálogo COD GEN');
+        }
         // E04 laboratorio / E05 presentación (se diligencian y aprueba el Administrador, como la molécula)
         if ($i['laboratorio'] !== null && !$l) {
             $rx = $rechazo('LABORATORIO', _u($i['laboratorio']));
@@ -516,7 +593,9 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
         // E06 / E07 / E14 código de producto
         if ($codigo !== null) {
             if (isset($siesaRef[$codigo])) $add('E06', 'ERROR', 'CODIGO PRODUCTO COMPLETO', $codigo, 'No existir en SIESA');
-            if (isset($creados[$codigo])) $add('E07', 'ERROR', 'CODIGO PRODUCTO COMPLETO', $codigo, 'No haberse creado');
+            if (isset($creados[$codigo])) $add('E07', 'ERROR', 'CODIGO PRODUCTO COMPLETO', $codigo, 'No haberse creado', $creados[$codigo]['estado'] === 'INACTIVO'
+                ? 'Ese código ya se creó y se inactivó (' . ($creados[$codigo]['motivo_inactivo'] ?: 'sin motivo') . '): el código no se reutiliza; corrija los datos (laboratorio o presentación) para que dé otro código'
+                : null);
             if (count($porCodigo[$codigo]) > 1) $add('E14', 'ERROR', 'CODIGO PRODUCTO COMPLETO', $codigo, 'Único en la solicitud');
         }
         // INVIMA (E09, igual que la Maestra Tarifaria) y SIESA por CUM (E08 / A04)
@@ -572,6 +651,9 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
         // en ninguna lista y sin línea EVENTO en la Maestra Tarifaria: se muestra el subplán EVENTO que le corresponde; abajo, E10 y la
         // solicitud al Administrador para incluirlo en la Maestra Tarifaria (no se crea hasta tener la línea)
         if (!$asignados && $c !== '') $asignados[$m && _u($m['pos_no_pos']) === 'NO POS' ? 'EVENTO NO PBS' : 'EVENTO POS'] = 'EVENTO';
+        // excepción UPC (pedido del usuario, 2026-12-11): COD GEN «POS Y NO POS» con el COD MUTUAL en el Contrato Evento → la línea EVENTO va en
+        // EVENTO POS y EVENTO NO PBS, además de CAPITA / EVENTO SAS si está en esos listados (TRANSFERENCIA DE PENDIENTES por su parte POS)
+        if ($m && nt_excepcion_upc($m['pos_no_pos']) && $enCtrEvento) { $asignados['EVENTO POS'] = 'EVENTO'; $asignados['EVENTO NO PBS'] = 'EVENTO'; }
         $subplanes = array_keys($asignados);
         // TRANSFERENCIA DE PENDIENTES (decisión del usuario, 2026-11-20): no es línea de la Maestra Tarifaria, pero el archivo de MEDICAR la crea
         // de una vez para los POS que están en el Contrato Evento (lo que Inconsistencias MEDICAR exige); los NO POS no van allí.
@@ -579,35 +661,86 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
         if (!$noPosM && $enCtrEvento && $subplanes) $subplanes[] = $spTransf;
         foreach ($subplanes as $sp) if (!isset($subplan[$sp]) || !(int) $subplan[$sp]['activo']) $add('E15', 'ERROR', 'CONTRATO MEDICAR (SUB PLAN)', $sp, 'Subplán activo con ID');
         $lineas = []; // subplán => datos de su línea de la Maestra Tarifaria
+        $propuestas = []; // subplán => línea nueva pedida al Administrador, con su precio M estimado
+        $primerSp = []; // la excepción UPC tiene dos subplanes con la misma línea EVENTO: se valida una vez
         foreach ($asignados as $sp => $k) {
+            if (isset($primerSp[$k])) {
+                if (isset($lineas[$primerSp[$k]])) $lineas[$sp] = $lineas[$primerSp[$k]];
+                if (isset($propuestas[$primerSp[$k]])) $propuestas[$sp] = $propuestas[$primerSp[$k]];
+                continue;
+            }
+            $primerSp[$k] = $sp;
             $ln = $nt["$c|$k"] ?? null;
             if (!$ln) {
-                // Flujo (pedido del usuario, 2026-11-11): 1) el producto debe estar en el contrato; 2) el Administrador lo incluye en la Maestra
-                // Tarifaria; 3) se crea en SIESA y MEDICAR. Si aún no está en el contrato, no se pide incluirlo en la MT (E11).
-                $fuera = $sug ? nt_fuera_de_contrato($sug, $k) : 'falta el COD AUF o el CUM';
-                if ($fuera) {
-                    $add('E11', 'ERROR', 'CONTRATO', "$c (línea $k)", 'Estar en el contrato', "PTE POR INCLUIR EN EL CONTRATO ($fuera). Cuando esté en el contrato, se pide incluirlo en la Maestra Tarifaria");
+                // Flujo (pedido del usuario, 2026-11-26): 1) quien crea digita el precio de compra y la calculadora propone el precio de venta;
+                // 2) el Administrador aprueba ese precio; 3) quien crea envía a incluir el producto en el contrato; 4) cuando está en el contrato,
+                // la línea entra sola a la Maestra Tarifaria con el precio aprobado (_sol_incluir_aprobadas) y se crea en SIESA y MEDICAR.
+                if (!$sug) {
+                    $add('E11', 'ERROR', 'CONTRATO', "$c (línea $k)", 'Estar en el contrato', 'PTE POR INCLUIR EN EL CONTRATO (falta el COD AUF o el CUM)');
                     continue;
                 }
+                $fuera = nt_fuera_de_contrato($sug, $k);
                 // el precio lo propone el usuario de creación (calculadora de precio de venta); el Administrador solo aprueba o rechaza
                 $pl = $propNt['lineas'][$k] ?? null;
+                // opción A (pedido del usuario, 2026-12-11): si el COD MUTUAL ya tiene precio M en la Maestra Tarifaria, la línea se crea con ese
+                // precio (sin calculadora), el mismo con que ya está creado en SIESA y MEDICAR. Si ese M supera el regulado, se usa la calculadora
+                // (la regla del regulado deja a la línea con su propio precio).
+                $mG = $sug['m_grupo'][$k] ?? null;
+                if ($mG !== null && !(($sug['regulado'] ?? null) !== null && $mG > _nt_peso((float) $sug['regulado']))) {
+                    $ivaL = _u($i['iva']) === 'CON IVA' ? 0.19 : 0;
+                    $pl = ['precio_venta' => round($mG / (1 + $ivaL), 2), 'origen' => 'PRECIO M',
+                        'regla' => 'Precio M del COD MUTUAL ' . ($sug['cod_mutual'] ?? '') . ' en la Maestra Tarifaria ($ ' . number_format($mG, 0, ',', '.') . ' con IVA)'];
+                }
                 if (!$pl || $pl['precio_venta'] === null) {
-                    $add('E10', 'ERROR', "PRECIO ($k)", '(vacío)', 'Precio de venta propuesto', "Ya está en el contrato: digite el precio de venta de la línea $k en «Precio para la Maestra Tarifaria» para pedir su inclusión");
+                    $add('E10', 'ERROR', "PRECIO ($k)", '(vacío)', 'Precio de venta propuesto', "Digite el precio de venta de la línea $k en «Precio para la Maestra Tarifaria» (calculadora) para que el Administrador lo apruebe");
+                    if ($fuera) $add('E11', 'ERROR', 'CONTRATO', "$c (línea $k)", 'Estar en el contrato', "PTE POR INCLUIR EN EL CONTRATO ($fuera). Primero el Administrador aprueba el precio; después se envía a incluir en el contrato");
                     continue;
                 }
                 $ctrRef = $sug['contrato_evento'] ?? [];
                 $datosNt = ['cum_facturar' => $c, 'cod_auf' => $e, 'contrato' => $k, 'descripcion' => $m['descripcion_general'] ?? null, 'cum' => $c,
-                    'cod_mutual' => $propNt['cod_mutual'] ?: ($sug['cod_mutual'] ?? null), 'iva' => _u($i['iva']) === 'CON IVA' ? 0.19 : 0,
+                    'cod_mutual' => ($propNt['cod_mutual'] ?? '') ?: ($sug['cod_mutual'] ?? null), 'iva' => _u($i['iva']) === 'CON IVA' ? 0.19 : 0,
                     'precio_venta' => $pl['precio_venta'], 'calculo' => array_intersect_key($pl, array_flip(['origen', 'regla', 'precio_compra', 'porcentaje'])),
                     'referencia' => ['precio_contrato' => $k === 'CAPITA' ? null : (($ctrRef[$i['tipo_medicamento'] === 'MEDICAMENTOS' ? '714' : '799'] ?? reset($ctrRef) ?: null)['valor'] ?? null),
-                        'tarifa_capita' => $k === 'CAPITA' ? ($sug['tarifa_capita'] ?? null) : null, 'precio_regulado' => $sug['regulado'] ?? null]];
+                        'tarifa_capita' => $k === 'CAPITA' ? ($sug['tarifa_capita'] ?? null) : null, 'precio_regulado' => $sug['regulado'] ?? null],
+                    '_fuera_contrato' => $fuera]; // con «_» no cuenta como cambio de datos (_sol_mismos)
                 $rx = $rechazo('INCLUIR_NT', "$c|$k");
                 $ult = _sol_ultima($pdo, 'INCLUIR_NT', "$c|$k");
+                // reglas de precio (pedido del usuario, 2026-11-26): el precio de la calculadora con IVA no supera el precio del contrato
+                // (EVENTO / EVENTO SAS) ni el regulado y es mayor a 1; si no cumple, no se envía al Administrador
+                $finP = round((float) $pl['precio_venta'] * (1 + (float) $datosNt['iva']));
+                $topeCtr = $k === 'CAPITA' ? null : $datosNt['referencia']['precio_contrato'];
+                $topeReg = $sug['regulado'] ?? null;
+                $fallas = array_values(array_filter([
+                    (float) $pl['precio_venta'] <= 1 ? 'el precio debe ser mayor a 1' : null,
+                    $topeCtr !== null && $finP > (float) $topeCtr + 0.5 ? 'con IVA ($ ' . number_format($finP, 0, ',', '.') . ') supera el precio del contrato ($ ' . number_format((float) $topeCtr, 0, ',', '.') . ')' : null,
+                    $topeReg !== null && $finP > (float) $topeReg + 0.5 ? 'con IVA ($ ' . number_format($finP, 0, ',', '.') . ') supera el precio regulado ($ ' . number_format((float) $topeReg, 0, ',', '.') . ')' : null,
+                ]));
+                if ($fallas) {
+                    $add('E10', 'ERROR', "PRECIO ($k)", $pl['precio_venta'], 'Cumplir las reglas de precio', ($pl['origen'] ?? '') === 'PRECIO M'
+                        ? 'El precio M del COD MUTUAL no cumple: ' . implode(' · ', $fallas) . '. Revise el precio de ese COD MUTUAL en la Maestra Tarifaria'
+                        : 'El precio de la calculadora no cumple: ' . implode(' · ', $fallas) . '. Corrija el precio de compra o el margen');
+                    if ($fuera) $add('E11', 'ERROR', 'CONTRATO', "$c (línea $k)", 'Estar en el contrato', "PTE POR INCLUIR EN EL CONTRATO ($fuera). Primero el Administrador aprueba el precio; después se envía a incluir en el contrato");
+                    continue;
+                }
                 if ($rx !== null && _sol_mismos($ult['datos'], array_diff_key($datosNt, ['referencia' => 1]))) {
                     $add('E10', 'ERROR', "PRECIO ($k)", $pl['precio_venta'], null, "Rechazado por el Administrador: $rx. Corrija el precio o el ID MUTUAL y valide de nuevo");
                     continue;
                 }
-                $aprobaciones[] = ['INCLUIR_NT', "$c|$k", $datosNt];
+                // precio ya aprobado (sin cambios) y el producto aún no está en el contrato: falta enviarlo a incluir (no se vuelve a pedir aprobación)
+                $aprobado = $ult && $ult['estado'] === 'APROBADA' && _sol_mismos($ult['datos'], array_diff_key($datosNt, ['referencia' => 1]));
+                if ($aprobado && $fuera) $add('E11', 'ERROR', 'CONTRATO', "$c (línea $k)", 'Estar en el contrato',
+                    'Precio aprobado por el Administrador ($ ' . number_format((float) $pl['precio_venta'], 2, ',', '.') . " sin IVA). PTE POR INCLUIR EN EL CONTRATO ($fuera): envíe a incluirlo; cuando esté en el contrato, entra a la Maestra Tarifaria con este precio y se crea");
+                elseif (!$aprobado) {
+                    $aprobaciones[] = ['INCLUIR_NT', "$c|$k", $datosNt];
+                    if ($fuera) $add('E11', 'ERROR', 'CONTRATO', "$c (línea $k)", 'Estar en el contrato', "PTE POR INCLUIR EN EL CONTRATO ($fuera). El precio espera la aprobación del Administrador; después se envía a incluir en el contrato");
+                }
+                // precio de creación mientras se aprueba: el M que tendrá la línea con el precio propuesto (CAPITA: la tarifa del Listado Cápita,
+                // sin superar el regulado, como la calcula la Maestra Tarifaria)
+                $tarifa = $k === 'CAPITA' && ($sug['tarifa_capita'] ?? null) !== null ? (float) $sug['tarifa_capita'] : null;
+                if ($tarifa !== null && ($sug['regulado'] ?? null) !== null && _nt_peso($tarifa) > _nt_peso((float) $sug['regulado'])) $tarifa = (float) $sug['regulado'];
+                $pf = $tarifa !== null ? _nt_peso($tarifa) : round((float) $pl['precio_venta'] * (1 + (float) $datosNt['iva']));
+                $propuestas[$sp] = ['contrato' => $k, 'cod_mutual' => $datosNt['cod_mutual'], 'precio' => (float) $pl['precio_venta'],
+                    'precio_m' => $mEstimado($k, $e, $datosNt['cod_mutual'], (float) $pf, isset($sug['regulado']) ? (float) $sug['regulado'] : null), 'propuesto' => !$aprobado, 'aprobado' => $aprobado]; // aprobado: el Administrador ya aprobó el precio (falta el contrato)
                 continue;
             }
             $pv = $ln['precio_venta'] !== null ? (float) $ln['precio_venta'] : null;
@@ -628,8 +761,12 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
         }
         // Precio de SIESA (lista L01, un solo precio): el de la línea EVENTO; si el producto no está en EVENTO, el de su
         // primera línea (CAPITA → EVENTO SAS). Decisión del usuario P6-3 (2026-10-11).
-        $principal = array_key_first(array_filter($lineas, fn($x) => $x['contrato'] === 'EVENTO')) ?? array_key_first($lineas);
-        $linea = $principal !== null ? $lineas[$principal] : null;
+        // Un solo precio de creación (pedido del usuario, 2026-11-26): el M de esa línea va a SIESA y a todos los subplanes de MEDICAR. Si la
+        // línea aún espera la aprobación del Administrador, el M que tendrá con el precio propuesto (en el orden de los subplanes).
+        $conPrecio = [];
+        foreach (array_keys($asignados) as $sp) if (isset($lineas[$sp]) || isset($propuestas[$sp])) $conPrecio[$sp] = $lineas[$sp] ?? $propuestas[$sp];
+        $principal = array_key_first(array_filter($conPrecio, fn($x) => $x['contrato'] === 'EVENTO')) ?? array_key_first($conPrecio);
+        $linea = $principal !== null ? $conPrecio[$principal] : null;
         // sin subplán (p.ej. no está en el contrato): ID MUTUAL y precio de la línea EVENTO solo como información (sigue en error)
         if (!$linea && $lineaEvento) $linea = ['contrato' => 'EVENTO', 'cod_mutual' => $lineaEvento['cod_mutual'],
             'precio' => $lineaEvento['precio_venta'] !== null ? (float) $lineaEvento['precio_venta'] : null,
@@ -639,15 +776,18 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
         $contratoNt = $linea['contrato'] ?? null;
         $precio = $linea['precio'] ?? null;
         // A09 (2026-11-11): lo nuevo creado por el usuario de creación espera la aprobación del Administrador; la creación (archivos) espera
-        $etq = ['MOLECULA' => 'COD GEN', 'ASIGNAR_POS' => 'POS / NO POS', 'LABORATORIO' => 'LABORATORIO', 'PRESENTACION' => 'PRESENTACION', 'INCLUIR_NT' => 'MAESTRA TARIFARIA'];
-        $espera = [['MOLECULA', $e], ['ASIGNAR_POS', $e], ['LABORATORIO', _u((string) $i['laboratorio'])], ['PRESENTACION', (string) $presTxt]];
+        $etq = ['MOLECULA' => 'COD GEN', 'ASIGNAR_POS' => 'POS / NO POS', 'LABORATORIO' => 'LABORATORIO', 'PRESENTACION' => 'PRESENTACION', 'INCLUIR_NT' => 'MAESTRA TARIFARIA',
+            'CLASIF_TECNICA' => 'CLASIFICACION TECNICA (COD GEN)'];
+        $espera = [['MOLECULA', $e], ['ASIGNAR_POS', $e], ['CLASIF_TECNICA', $e], ['LABORATORIO', _u((string) $i['laboratorio'])], ['PRESENTACION', (string) $presTxt]];
         foreach ($asignados as $k) $espera[] = ['INCLUIR_NT', "$c|$k"];
         foreach ($aprobaciones as [$t, $cl]) $espera[] = [$t, $cl];
         $vistos = [];
         foreach ($espera as [$t, $cl]) {
             if ($cl === '' || isset($vistos["$t|$cl"]) || !(isset($pendientes["$t|$cl"]) || in_array([$t, $cl], array_map(fn($x) => [$x[0], $x[1]], $aprobaciones), true))) continue;
             $vistos["$t|$cl"] = true;
-            $add('A09', 'ALERTA', $etq[$t] ?? $t, $cl, null, 'Pendiente de aprobación del Administrador: el producto se crea cuando la apruebe');
+            $add('A09', 'ALERTA', $etq[$t] ?? $t, $cl, null, $t === 'CLASIF_TECNICA'
+                ? 'Pendiente de aprobación del químico farmacéutico (tipo de riesgo DM / gestión Bodega o SAF): el producto se crea cuando la apruebe'
+                : 'Pendiente de aprobación del Administrador: el producto se crea cuando la apruebe');
         }
         // E16 RIPS
         foreach (['forma_farmaceutica_rips' => 'FFM', 'concentracion_rips' => 'UMM', 'unidad_medida_rips' => 'UPR'] as $k => $t) {
@@ -671,7 +811,10 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
             'unidad_orden' => $p['unidad_orden'] ?? null, 'laboratorio_codigo' => $l['codigo'] ?? null, 'subplanes' => $subplanes,
             'molecula_en_medicar' => $moleculaEnMedicar,
             'contrato_nt' => $contratoNt, 'cod_mutual' => $linea['cod_mutual'] ?? null, 'precio' => $precio,
-            'precio_m' => $linea['precio_m'] ?? null, 'lineas' => $lineas];
+            'precio_m' => $linea['precio_m'] ?? null, 'lineas' => $lineas,
+            // precio de creación (SIESA y todos los subplanes de MEDICAR) y de qué línea sale; propuesto = la línea espera la aprobación
+            'precio_creacion' => $principal !== null ? ($linea['precio_m'] ?? $linea['precio']) : null, 'precio_creacion_subplan' => $principal,
+            'precio_creacion_propuesto' => !empty($linea['propuesto']), 'precio_creacion_aprobado' => !empty($linea['aprobado']), 'lineas_propuestas' => $propuestas];
         $pdo->prepare('UPDATE proc_lote_item SET codigo_producto_completo = ?, contrato_medicar = ?, categoria_pbs = ?, tipo_operacion = ?, resultado = ?,
                        datos_calculados = ?, actualizado_en = ? WHERE id = ?')
             ->execute([$codigo, implode(' + ', $subplanes), $m['pos_no_pos'] ?? null, 'CREACION', $estado, json_encode($calculado, JSON_UNESCAPED_UNICODE), ahora(), $id]);
@@ -707,6 +850,14 @@ function molecula_proponer(PDO $pdo, array $in, int $usuarioId): array {
         $st->execute([$id]);
         $antes = $st->fetch();
         if (!$antes) throw new ErrorApi('El COD GEN no existe.', 404);
+        // COD GEN aprobado con la clasificación técnica pendiente o rechazada (2026-12-11): solo corrige el tipo de riesgo DM y la gestión
+        if (!in_array($antes['aprobacion'], ['PENDIENTE', 'RECHAZADO'], true) && in_array($antes['clasif_aprobacion'] ?? null, ['PENDIENTE', 'RECHAZADO'], true)) {
+            $r = molecula_guardar($pdo, array_intersect_key($in, array_flip(MOLECULA_CLASIF_TECNICA)) + $antes, $usuarioId);
+            $st = $pdo->prepare("SELECT DISTINCT i.lote_id FROM proc_lote_item i JOIN proc_lote l ON l.id = i.lote_id WHERE l.estado IN ('BORRADOR', 'VALIDADA') AND UPPER(i.codigo_generico_audifarma) = ?");
+            $st->execute([_u($antes['cod_gen_audifarma'])]);
+            foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $l) sol_validar($pdo, (int) $l, $usuarioId);
+            return $r;
+        }
         if (!in_array($antes['aprobacion'], ['PENDIENTE', 'RECHAZADO'], true)) throw new ErrorApi('Este COD GEN ya está aprobado: solo el Administrador lo edita.', 403);
         $in['codigo_medicar'] = $antes['codigo_medicar']; // el código Medicar lo asigna el aplicativo
     } else {
@@ -717,7 +868,7 @@ function molecula_proponer(PDO $pdo, array $in, int $usuarioId): array {
     $pdo->prepare("UPDATE cat_molecula SET aprobacion = 'PENDIENTE', activo = 1 WHERE id = ?")->execute([$m['id']]);
     $cod = _u($m['cod_gen_audifarma']);
     $datos = array_intersect_key($m, array_flip(['cod_gen_audifarma', 'descripcion_general', 'codigo_medicar', 'concentracion_agrupada', 'principio_activo',
-        'forma_farmaceutica', 'via_administracion', 'grupo_farmacologico', 'pos_no_pos', 'cadena_frio', 'clasificacion_entrega', 'cantidad_tope']));
+        'forma_farmaceutica', 'via_administracion', 'grupo_farmacologico', 'pos_no_pos', 'excepcion_upc', 'cadena_frio', 'clasificacion_entrega', 'tipo_producto', 'cantidad_tope']));
     _sol_pedir($pdo, null, 'MOLECULA', $cod, $datos, $usuarioId);
     // los productos por crear que usan este COD GEN muestran la espera (A09) o dejan de mostrar el rechazo
     $st = $pdo->prepare("SELECT DISTINCT i.lote_id FROM proc_lote_item i JOIN proc_lote l ON l.id = i.lote_id WHERE l.estado IN ('BORRADOR', 'VALIDADA') AND UPPER(i.codigo_generico_audifarma) = ?");
@@ -736,6 +887,16 @@ function molecula_rechazos(PDO $pdo): array {
     return $out;
 }
 
+/** Motivo del rechazo de la clasificación técnica (químico farmacéutico) de cada COD GEN con la clasificación rechazada (2026-12-11). */
+function molecula_clasif_rechazos(PDO $pdo): array {
+    $out = [];
+    foreach ($pdo->query("SELECT cod_gen_audifarma FROM cat_molecula WHERE clasif_aprobacion = 'RECHAZADO'")->fetchAll(PDO::FETCH_COLUMN) as $c) {
+        $u = _sol_ultima($pdo, 'CLASIF_TECNICA', _u($c));
+        if ($u && $u['estado'] === 'RECHAZADA') $out[$c] = $u['motivo'] ?: 'sin motivo';
+    }
+    return $out;
+}
+
 function sol_aprobaciones(PDO $pdo, string $estado = 'PENDIENTE'): array {
     $st = $pdo->prepare("SELECT a.*, i.lote_id, i.fila, i.cum, i.codigo_generico_audifarma, i.nombre_comercial, u.nombre AS solicitado_por_nombre, r.nombre AS resuelto_por_nombre
                            FROM proc_aprobacion a LEFT JOIN proc_lote_item i ON i.id = a.lote_item_id
@@ -746,12 +907,37 @@ function sol_aprobaciones(PDO $pdo, string $estado = 'PENDIENTE'): array {
 }
 
 /**
+ * Precios aprobados por el Administrador cuyo producto aún no estaba en el contrato (pedido del usuario, 2026-11-26): cuando el contrato ya lo
+ * incluye (se cargó un Contrato Evento / Listado nuevo), la línea entra a la Maestra Tarifaria con el precio aprobado. Corre al validar.
+ */
+function _sol_incluir_aprobadas(PDO $pdo, int $usuarioId): void {
+    $st = $pdo->query("SELECT id, datos FROM proc_aprobacion WHERE tipo = 'INCLUIR_NT' AND estado = 'APROBADA' AND datos LIKE '%_solo_precio%' ORDER BY id");
+    foreach ($st->fetchAll() as $a) {
+        $d = json_decode((string) $a['datos'], true) ?: [];
+        if (empty($d['_solo_precio']) || !empty($d['_incluida_en'])) continue;
+        $sug = nt_sugerencia($pdo, (string) $d['cod_auf'], (string) $d['cum_facturar'], (string) ($d['cod_mutual'] ?? ''));
+        if (nt_fuera_de_contrato($sug, (string) $d['contrato']) !== null) continue; // aún no está en el contrato
+        $ex = $pdo->prepare('SELECT 1 FROM nt_item WHERE UPPER(cum_facturar) = ? AND contrato = ? AND activo = 1');
+        $ex->execute([_u($d['cum_facturar']), $d['contrato']]);
+        // si no se puede incluir (p.ej. el COD AUF dejó de existir), se intenta en la próxima validación; el producto sigue con su E11 / E12
+        if (!$ex->fetchColumn()) try {
+            nt_guardar($pdo, ['id' => 0, 'cod_auf' => $d['cod_auf'], 'cum_facturar' => $d['cum_facturar'], 'cum' => $d['cum'] ?? $d['cum_facturar'],
+                'cod_mutual' => $d['cod_mutual'] ?? '', 'iva' => $d['iva'] ?? 0,
+                'lineas' => [['contrato' => $d['contrato'], 'precio_venta' => $d['precio_venta'], 'calculo' => $d['calculo'] ?? null]]], $usuarioId);
+        } catch (ErrorApi $e) { continue; }
+        $d['_incluida_en'] = ahora();
+        $pdo->prepare('UPDATE proc_aprobacion SET datos = ? WHERE id = ?')->execute([json_encode($d, JSON_UNESCAPED_UNICODE), $a['id']]);
+        auditar($usuarioId, 'NT_INCLUIR_APROBADO', 'proc_aprobacion', (int) $a['id'], null, ['clave' => "{$d['cum_facturar']}|{$d['contrato']}", 'precio_venta' => $d['precio_venta']]);
+    }
+}
+
+/**
  * El Administrador aprueba o rechaza. Al aprobar se aplica en el catálogo / Maestra Tarifaria:
  *  MOLECULA -> crea el COD GEN · LABORATORIO -> crea el laboratorio · PRESENTACION -> crea la presentación ·
  *  ASIGNAR_POS -> actualiza POS / NO POS del COD GEN · INCLUIR_NT -> agrega el producto a la Maestra Tarifaria (con sus líneas).
  * $ajustes: los datos revisados por el Administrador (reemplazan los propuestos). Luego se revalida la solicitud.
  */
-function sol_resolver(PDO $pdo, int $aprobacionId, bool $aprobar, array $ajustes, string $motivo, int $usuarioId): array {
+function sol_resolver(PDO $pdo, int $aprobacionId, bool $aprobar, array $ajustes, string $motivo, int $usuarioId, bool $revalidar = true): array {
     $st = $pdo->prepare("SELECT a.*, i.lote_id FROM proc_aprobacion a LEFT JOIN proc_lote_item i ON i.id = a.lote_item_id WHERE a.id = ?");
     $st->execute([$aprobacionId]);
     $a = $st->fetch();
@@ -776,6 +962,12 @@ function sol_resolver(PDO $pdo, int $aprobacionId, bool $aprobar, array $ajustes
             if ($aprobar && _u($m['pos_no_pos']) === 'ASIGNAR') $pdo->prepare('UPDATE cat_molecula SET pos_no_pos = ?, actualizado_en = ? WHERE id = ?')->execute([$datos['pos_no_pos'], ahora(), $m['id']]);
             if (!$aprobar) $pdo->prepare("UPDATE cat_molecula SET pos_no_pos = 'ASIGNAR', actualizado_en = ? WHERE id = ?")->execute([ahora(), $m['id']]);
             break;
+        case 'CLASIF_TECNICA':
+            // (2026-12-11) el químico farmacéutico aprueba o rechaza el tipo de riesgo DM y la gestión Bodega / SAF del COD GEN (ya quedaron en el catálogo)
+            $m = $fila('SELECT * FROM cat_molecula WHERE UPPER(cod_gen_audifarma) = ?', [$cod]);
+            if (!$m) throw new ErrorApi('El COD GEN ya no existe.', 404);
+            $pdo->prepare('UPDATE cat_molecula SET clasif_aprobacion = ? WHERE id = ?')->execute([$aprobar ? null : 'RECHAZADO', $m['id']]);
+            break;
         case 'LABORATORIO':
             $l = $fila('SELECT * FROM cat_laboratorio WHERE UPPER(TRIM(nombre)) = ?', [_u($datos['nombre'] ?? '')]);
             if ($aprobar) {
@@ -793,6 +985,14 @@ function sol_resolver(PDO $pdo, int $aprobacionId, bool $aprobar, array $ajustes
         case 'INCLUIR_NT':
             if ($aprobar) {
                 if (!isset($datos['precio_venta'])) throw new ErrorApi('Esta solicitud es anterior al cambio y no trae precio: recházela para que el usuario de creación digite el precio y la vuelva a enviar.', 422);
+                // (2026-11-26) si el producto aún no está en el contrato se aprueba solo el precio: la línea entra a la Maestra Tarifaria cuando
+                // el contrato lo incluya (_sol_incluir_aprobadas, al validar)
+                $sugR = nt_sugerencia($pdo, (string) $datos['cod_auf'], (string) $datos['cum_facturar'], (string) ($datos['cod_mutual'] ?? ''));
+                if (($fueraR = nt_fuera_de_contrato($sugR, (string) $datos['contrato'])) !== null) {
+                    $datos['_solo_precio'] = true; $datos['_fuera_contrato'] = $fueraR;
+                    $resultado = ['solo_precio' => true, 'motivo' => $fueraR];
+                    break;
+                }
                 $resultado = nt_guardar($pdo, ['id' => 0, 'cod_auf' => $datos['cod_auf'], 'cum_facturar' => $datos['cum_facturar'], 'cum' => $datos['cum'] ?? $datos['cum_facturar'],
                     'cod_mutual' => $datos['cod_mutual'] ?? '', 'iva' => $datos['iva'] ?? 0,
                     'lineas' => [['contrato' => $datos['contrato'], 'precio_venta' => $datos['precio_venta'], 'calculo' => $datos['calculo'] ?? null]]], $usuarioId);
@@ -808,10 +1008,113 @@ function sol_resolver(PDO $pdo, int $aprobacionId, bool $aprobar, array $ajustes
     $lotes = $pdo->prepare("SELECT DISTINCT i.lote_id FROM proc_lote_item i JOIN proc_lote l ON l.id = i.lote_id WHERE l.estado IN ('BORRADOR', 'VALIDADA')
                              AND (i.id = ? OR UPPER(i.codigo_generico_audifarma) = ? OR UPPER(i.laboratorio) = ? OR UPPER(i.cum) = ?)");
     $lotes->execute([$a['lote_item_id'], _u($datos['cod_gen_audifarma'] ?? $datos['cod_auf'] ?? ''), _u($datos['nombre'] ?? ''), _u($datos['cum_facturar'] ?? '')]);
-    foreach ($lotes->fetchAll(PDO::FETCH_COLUMN) as $l) sol_validar($pdo, (int) $l, $usuarioId); // también al rechazar: el producto muestra el motivo
+    $afectados = array_map('intval', $lotes->fetchAll(PDO::FETCH_COLUMN));
+    if (!$revalidar) return ['aprobada' => $aprobar, 'resultado' => $resultado, 'lotes' => $afectados]; // en bloque: se revalida al final
+    foreach ($afectados as $l) sol_validar($pdo, $l, $usuarioId); // también al rechazar: el producto muestra el motivo
     return ['aprobada' => $aprobar, 'resultado' => $resultado];
 }
 
+/**
+ * Aprobación en bloque de la clasificación técnica (pedido del usuario, 2026-12-11: los COD GEN completados por planilla quedan pendientes
+ * y el químico farmacéutico los aprueba juntos). Solo el tipo CLASIF_TECNICA; las solicitudes afectadas se revalidan una vez al final.
+ */
+function sol_resolver_bloque(PDO $pdo, array $ids, bool $aprobar, string $motivo, int $usuarioId): array {
+    $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
+    if (!$ids) throw new ErrorApi('Seleccione al menos una aprobación.', 422);
+    $st = $pdo->prepare('SELECT tipo, estado FROM proc_aprobacion WHERE id = ?');
+    $lotes = []; $n = 0;
+    foreach ($ids as $id) {
+        $st->execute([$id]); $a = $st->fetch();
+        if (!$a || $a['estado'] !== 'PENDIENTE') continue;
+        if ($a['tipo'] !== 'CLASIF_TECNICA') throw new ErrorApi('La aprobación en bloque es solo para la clasificación técnica del COD GEN.', 422);
+        $r = sol_resolver($pdo, $id, $aprobar, [], $motivo, $usuarioId, false);
+        foreach ($r['lotes'] as $l) $lotes[$l] = true;
+        $n++;
+    }
+    foreach (array_keys($lotes) as $l) sol_validar($pdo, $l, $usuarioId);
+    return ['resueltas' => $n, 'aprobada' => $aprobar];
+}
+
+
+// ------------------------------------------------------------------------------------------- aprobación masiva de la clasificación técnica
+/**
+ * Plantilla de aprobación masiva de la clasificación técnica (pedido del usuario, 2026-12-11: con miles de COD GEN cargados por planilla no se
+ * aprueba uno por uno). Una fila por aprobación pendiente; el químico farmacéutico diligencia DECISION (APROBAR / RECHAZAR) y el motivo.
+ */
+const CLASIF_EXCEL_ENC = ['ID APROBACION', 'COD GEN', 'DESCRIPCION', 'TIPO 714/799', 'TIPOS DE RIESGOS DM', 'GESTION BODEGA O SAF', 'RIESGO DM ANTES', 'GESTION ANTES',
+    'SOLICITADO POR', 'FECHA SOLICITUD', 'DECISION', 'MOTIVO RECHAZO'];
+
+function clasif_plantilla(PDO $pdo, string $destino): string {
+    require_once __DIR__ . '/xlsx_writer.php';
+    $st = $pdo->query("SELECT a.id, a.clave, a.datos, a.solicitado_en, u.nombre FROM proc_aprobacion a LEFT JOIN seg_usuario u ON u.id = a.solicitado_por
+                        WHERE a.tipo = 'CLASIF_TECNICA' AND a.estado = 'PENDIENTE' ORDER BY a.id");
+    $filas = (function () use ($st) {
+        foreach ($st as $a) {
+            $d = json_decode((string) $a['datos'], true) ?: [];
+            yield [(string) $a['id'], (string) $a['clave'], $d['descripcion_general'] ?? null, $d['tipo_producto'] ?? null, $d['riesgo_dm'] ?? null, $d['gestion_bodega'] ?? null,
+                $d['_antes']['riesgo_dm'] ?? null, $d['_antes']['gestion_bodega'] ?? null, $a['nombre'], substr((string) $a['solicitado_en'], 0, 16), null, null];
+        }
+    })();
+    $instr = [['Aprobación masiva de la clasificación técnica del COD GEN (tipo de riesgo DM y gestión Bodega o SAF).'],
+        ['1. En la hoja APROBACIONES, columna DECISION: escriba APROBAR o RECHAZAR. Deje vacía la fila que no quiera resolver todavía.'],
+        ['2. Si rechaza, escriba el MOTIVO RECHAZO (obligatorio): quien registró la clasificación lo ve para corregirla.'],
+        ['3. No cambie las demás columnas. Si una clasificación cambió después de descargar la plantilla, esa fila sale con error: descargue otra.'],
+        ['4. Cárguela en Aprobaciones → «Cargar plantilla»: primero se muestra la vista previa y luego se aplica todo junto.']];
+    XlsxWriter::guardar($destino, [['nombre' => 'APROBACIONES', 'encabezados' => CLASIF_EXCEL_ENC, 'filas' => $filas],
+        ['nombre' => 'INSTRUCCIONES', 'encabezados' => ['INSTRUCCIONES'], 'filas' => $instr]]);
+    return 'APROBACION_CLASIFICACION_TECNICA_' . date('Ymd') . '.xlsx';
+}
+
+/** Lee la plantilla diligenciada: vista previa (aprobar, rechazar, errores) y, con $aplicar, resuelve todo junto y revalida una vez al final. */
+function clasif_procesar_excel(PDO $pdo, string $ruta, string $nombre, int $usuarioId, bool $aplicar): array {
+    require_once __DIR__ . '/xlsx_reader.php';
+    try { $x = new XlsxReader($ruta); } catch (Throwable) { throw new ErrorApi('El archivo no se pudo abrir como Excel (.xlsx).', 422); }
+    $hoja = in_array('APROBACIONES', $x->hojas(), true) ? 'APROBACIONES' : $x->hojas()[0];
+    $enc = fn($v) => strtr(mb_strtoupper(trim(preg_replace('/\s+/u', ' ', (string) $v))), ['Á' => 'A', 'É' => 'E', 'Í' => 'I', 'Ó' => 'O', 'Ú' => 'U']);
+    $mapa = null; $filas = [];
+    foreach ($x->filas($hoja) as $num => $celdas) {
+        if ($mapa === null) { $mapa = []; foreach ($celdas as $l => $v) $mapa[$enc($v)] = $l; continue; }
+        $v = fn($k) => trim((string) ($celdas[$mapa[$k] ?? ''] ?? ''));
+        if ($v('ID APROBACION') === '' && $v('DECISION') === '') continue;
+        $filas[$num] = ['id' => $v('ID APROBACION'), 'cod' => mb_strtoupper($v('COD GEN')), 'decision' => $enc($v('DECISION')), 'motivo' => $v('MOTIVO RECHAZO'),
+            'riesgo' => mb_strtoupper($v('TIPOS DE RIESGOS DM')), 'gestion' => mb_strtoupper($v('GESTION BODEGA O SAF'))];
+    }
+    if ($mapa === null || !isset($mapa['ID APROBACION'], $mapa['DECISION'])) throw new ErrorApi('Use la plantilla de aprobación descargada (faltan las columnas ID APROBACION o DECISION).', 422);
+    $st = $pdo->prepare('SELECT * FROM proc_aprobacion WHERE id = ?');
+    $errores = []; $aprobar = []; $rechazar = []; $sinDecision = 0; $vistos = [];
+    $err = function (int $fila, string $cod, string $motivo) use (&$errores) { if (count($errores) < 500) $errores[] = ['fila' => $fila, 'cod' => $cod, 'motivo' => $motivo]; };
+    foreach ($filas as $num => $f) {
+        $dec = match (true) { in_array($f['decision'], ['APROBAR', 'APROBADO', 'APROBADA', 'SI', 'A'], true) => 'A', in_array($f['decision'], ['RECHAZAR', 'RECHAZADO', 'RECHAZADA', 'NO', 'R'], true) => 'R',
+            $f['decision'] === '' => '', default => '?' };
+        if ($dec === '') { $sinDecision++; continue; }
+        if ($dec === '?') { $err($num, $f['cod'], "DECISION «{$f['decision']}» no válida: use APROBAR o RECHAZAR"); continue; }
+        $id = (int) preg_replace('/\.0+$/', '', $f['id']);
+        if (isset($vistos[$id])) { $err($num, $f['cod'], "La aprobación $id está repetida (fila {$vistos[$id]})"); continue; }
+        $vistos[$id] = $num;
+        $st->execute([$id]); $a = $st->fetch();
+        if (!$a || $a['tipo'] !== 'CLASIF_TECNICA') { $err($num, $f['cod'], 'No es una aprobación de clasificación técnica: use la plantilla descargada'); continue; }
+        if (_u($a['clave']) !== $f['cod']) { $err($num, $f['cod'], "El ID $id corresponde al COD GEN {$a['clave']}, no a {$f['cod']}"); continue; }
+        if ($a['estado'] !== 'PENDIENTE') { $err($num, $f['cod'], 'Ya fue ' . ($a['estado'] === 'APROBADA' ? 'aprobada' : 'rechazada') . ': quítela o descargue otra plantilla'); continue; }
+        $d = json_decode((string) $a['datos'], true) ?: [];
+        if ($f['riesgo'] !== mb_strtoupper((string) ($d['riesgo_dm'] ?? '')) || $f['gestion'] !== mb_strtoupper((string) ($d['gestion_bodega'] ?? ''))) {
+            $err($num, $f['cod'], 'La clasificación cambió después de descargar la plantilla (ahora: riesgo DM ' . ($d['riesgo_dm'] ?? '—') . ' · gestión ' . ($d['gestion_bodega'] ?? '—') . '): descargue otra'); continue;
+        }
+        if ($dec === 'R' && $f['motivo'] === '') { $err($num, $f['cod'], 'Para rechazar escriba el MOTIVO RECHAZO'); continue; }
+        if ($dec === 'A') $aprobar[] = $id; else $rechazar[] = ['id' => $id, 'motivo' => $f['motivo']];
+    }
+    $resultado = ['archivo' => $nombre, 'resumen' => ['filas' => count($filas), 'aprobar' => count($aprobar), 'rechazar' => count($rechazar), 'sin_decision' => $sinDecision, 'errores' => count($errores)],
+        'errores' => $errores, 'aplicado' => false];
+    if (!$aplicar) return $resultado;
+    if ($errores) throw new ErrorApi('La plantilla tiene errores: corríjalos y vuelva a cargarla. No se aplicó nada.', 422);
+    if (!$aprobar && !$rechazar) throw new ErrorApi('No hay decisiones para aplicar (DECISION vacía en todas las filas).', 422);
+    $lotes = [];
+    foreach ($aprobar as $id) foreach (sol_resolver($pdo, $id, true, [], '', $usuarioId, false)['lotes'] as $l) $lotes[$l] = true;
+    foreach ($rechazar as $r) foreach (sol_resolver($pdo, $r['id'], false, [], $r['motivo'], $usuarioId, false)['lotes'] as $l) $lotes[$l] = true;
+    foreach (array_keys($lotes) as $l) sol_validar($pdo, $l, $usuarioId);
+    auditar($usuarioId, 'CLASIF_EXCEL_CARGUE', 'proc_aprobacion', null, null, ['archivo' => $nombre, 'hash' => hash_file('sha256', $ruta), 'aprobadas' => count($aprobar), 'rechazadas' => count($rechazar)]);
+    $resultado['aplicado'] = true;
+    return $resultado;
+}
 
 // ------------------------------------------------------------------------------------------- listas y exportación
 /** Opciones del formulario del producto (de los catálogos): lo que no se digita libre. */

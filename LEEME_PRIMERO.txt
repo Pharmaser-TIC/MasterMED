@@ -1,0 +1,96 @@
+ACTUALIZACIÓN DEL APLICATIVO CREACIÓN DE MEDICAMENTOS — 14 de diciembre de 2026
+==============================================================================
+
+Va sobre la actualización del 23 de noviembre (instalada en el servidor). INCLUYE los cambios de la carpeta del 26 de
+noviembre, que no se envió: esta la reemplaza.
+
+Trae SOLO código: 11 archivos, con la misma estructura de carpetas. No trae bases de datos, datos ni config.local.php,
+así que no borra ni reemplaza la información ni la configuración del servidor.
+  api.php
+  assets/app.css
+  assets/app.js
+  lib/catalogos_admin.php
+  lib/catalogos_excel.php
+  lib/correcciones.php
+  lib/creacion.php
+  lib/nota_tecnica.php
+  lib/schema.php
+  lib/semillas.php
+  lib/solicitudes.php
+
+No ejecute trasladar_a_mysql.php ni setup_db.php.
+
+CAMBIOS EN LA BASE (los aplica actualizar_estructura.php, paso 3)
+Solo AGREGAN; no borran filas ni columnas:
+  - Columnas nuevas (todas admiten vacío, sin valor por defecto: el ALTER es seguro):
+      cat_molecula:  tipo_producto, riesgo_dm, gestion_bodega, clasif_aprobacion, excepcion_upc
+      prod_producto: motivo_inactivo, inactivado_por, inactivado_en
+  - Permiso nuevo CLASIFICACION.APROBAR y dos perfiles nuevos: «Químico farmacéutico» (QUIMICO) y
+    «Administrador junior» (ADMIN_JR). Los perfiles que ya existen no se modifican, salvo que al Administrador se le
+    agrega CLASIFICACION.APROBAR.
+  - Tres migraciones de datos, una sola vez (quedan registradas en sis_migracion y en auditoría):
+      M043_CLASIFICACION_TECNICA  agrega el permiso CLASIFICACION.APROBAR al perfil Administrador (una fila).
+      M044_TIPO_COD_GEN_DESDE_MT  llena el Tipo 714 / 799 de los COD GEN que lo tienen vacío, según sus líneas de la
+                                  Maestra Tarifaria (solo si todas son del mismo tipo; los que tienen líneas 714 y 799
+                                  quedan vacíos y se listan en la auditoría); en los 714 el riesgo DM vacío queda
+                                  NO APLICA. No toca la Maestra Tarifaria ni otros datos del COD GEN.
+      M045_NT07_NOMBRE            cambia el nombre y la acción sugerida de la regla NT07 («CUM no enlazado con la
+                                  Maestra Mutual Ser»).
+  Ejecutarlo dos veces no hace daño: la segunda vez no aplica nada.
+
+PASOS EN EL SERVIDOR (hágalo en una ventana corta de mantenimiento)
+1. Saque un respaldo de la base del servidor (por ejemplo, mysqldump de creacion_items).
+2. Copie y pegue esta carpeta sobre el código fuente del aplicativo, reemplazando los archivos.
+   IMPORTANTE — EL APLICATIVO CORRE EN DOCKER: el Dockerfile copia el código DENTRO de la imagen
+   (COPY . /var/www/html/). Pegar los archivos en la carpeta NO cambia el contenedor que está corriendo:
+   hay que reconstruir la imagen y volver a crear el contenedor, por ejemplo:
+       docker build -t <imagen-del-aplicativo> .
+       docker compose up -d --force-recreate        (o docker stop / docker rm / docker run, como lo desplieguen)
+   La carpeta data va en un volumen montado: no se borra ni se reemplaza al reconstruir.
+3. OBLIGATORIO en esta actualización, INMEDIATAMENTE después del paso 2: ejecute DENTRO del contenedor nuevo
+       docker exec -it <contenedor> php /var/www/html/actualizar_estructura.php
+   Debe terminar sin errores y mostrar las tres líneas «Migración de datos aplicada: M043…, M044…, M045…».
+   Mientras no se ejecute, la Maestra Tarifaria, el Inicio y Crear productos dan error (el código nuevo lee columnas
+   que este paso crea). No se dañan datos, pero los usuarios no deben entrar hasta terminar este paso.
+4. Los usuarios deben recargar el navegador con Ctrl + F5.
+
+CÓMO COMPROBAR QUE QUEDÓ INSTALADA (en el servidor)
+   docker exec <contenedor> grep -c "function sol_resolver_bloque" /var/www/html/lib/solicitudes.php      → debe dar 1
+   docker exec <contenedor> grep -c "function cre_inactivar" /var/www/html/lib/creacion.php                → debe dar 1
+   docker exec <contenedor> grep -c "const NT_POS_EXCEPCION" /var/www/html/lib/nota_tecnica.php            → debe dar 1
+   docker exec <contenedor> grep -c "function alertasClasificacion" /var/www/html/assets/app.js            → debe dar 1
+   Si alguno da 0, el contenedor sigue con el código anterior: falta reconstruir la imagen (paso 2).
+   En la base:  SELECT codigo FROM sis_migracion WHERE codigo IN ('M043_CLASIFICACION_TECNICA','M044_TIPO_COD_GEN_DESDE_MT','M045_NT07_NOMBRE');
+                → debe devolver las tres.
+
+VERIFICADO ANTES DE ENVIAR
+- En un MySQL 8.4 local con la base en el mismo estado del servidor (actualizaciones del 20 y del 23 de noviembre
+  aplicadas): actualizar_estructura.php sin errores, con las tres migraciones; ejecutado por segunda vez, no aplica nada.
+- Los datos no cambian: mismas filas en la Maestra Tarifaria, sus PLU, COD GEN, laboratorios, presentaciones, Maestro SIESA
+  y usuarios; misma suma de precios, mismas líneas activas y mismas descripciones del COD GEN antes y después.
+- Pruebas de los flujos (creación, precio, aprobaciones, clasificación técnica, excepción UPC, inactivar producto,
+  perfiles), revisión de Inconsistencias SIESA / MEDICAR, exportar e importar la Maestra Tarifaria sin cambios y las
+  consultas de la API.
+- Revisión del código enfocada en riesgos para producción (borrados, actualizaciones masivas, migraciones, permisos,
+  compatibilidad MySQL): sin hallazgos críticos; los puntos encontrados se corrigieron antes de armar esta carpeta.
+
+QUÉ CAMBIA (resumen para los usuarios)
+- Crear productos — precio: un solo precio de creación para SIESA y MEDICAR; calculadora con las reglas de precio; si el
+  COD MUTUAL ya tiene precio M en la Maestra Tarifaria se usa ese; el precio se aprueba antes de que el producto entre al
+  contrato y la línea entra sola a la Maestra Tarifaria cuando el contrato lo incluye.
+- COD GEN: columnas Tipo 714 / 799, Tipos de riesgos DM y Gestión Bodega o SAF (obligatorias en insumos), en el catálogo,
+  la planilla, Crear productos y la Maestra Tarifaria (tabla y descarga). Las aprueba el químico farmacéutico (perfil
+  nuevo), una por una, todas juntas o con una plantilla de aprobación masiva.
+- Excepción UPC: el POS / NO POS del COD GEN admite «POS Y NO POS»; con el COD MUTUAL en el Contrato Evento la línea EVENTO
+  va en EVENTO POS y EVENTO NO PBS.
+- Perfil «Administrador junior»: lo operativo del Administrador, sin usuarios, perfiles, parámetros ni clasificación técnica.
+- Inicio: tarjetas de pendientes del químico y de COD GEN sin clasificación. Indicador «Cargando…» en cada página y barra
+  de carga; al cerrar o vencerse la sesión se vuelve a entrar sin refrescar.
+- Creaciones y archivos: lista de productos creados; un producto mal creado se inactiva con motivo (no se borra).
+- Regla NT07 renombrada: «CUM no enlazado con la Maestra Mutual Ser».
+
+A TENER EN CUENTA DESPUÉS DE INSTALAR
+- Crear los usuarios del químico farmacéutico y del Administrador junior y asignarles su perfil (Usuarios).
+- Los COD GEN que quedan como insumos (799) sin riesgo DM ni gestión se pueden seguir usando y editando; esos dos datos se
+  piden al crear un producto de insumo con ese COD GEN o se completan con la planilla del catálogo (luego los aprueba el
+  químico farmacéutico).
