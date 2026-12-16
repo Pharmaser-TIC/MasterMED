@@ -427,7 +427,11 @@ document.addEventListener('toggle', (ev) => {
   const alto = lista.offsetHeight; const ancho = lista.offsetWidth;
   const arriba = r.bottom + 4 + alto > window.innerHeight - 8 && r.top - 4 - alto > 8;
   lista.style.top = `${arriba ? r.top - 4 - alto : r.bottom + 4}px`;
-  lista.style.left = `${Math.max(8, Math.min(r.right - ancho, window.innerWidth - ancho - 8))}px`;
+  // alineada a la derecha del botón; si así se mete debajo del menú lateral (⋯ de la primera columna de una tabla), se abre hacia la derecha
+  const menuLat = document.getElementById('menu')?.getBoundingClientRect();
+  const minIzq = (menuLat && menuLat.width && menuLat.right < window.innerWidth / 2 ? menuLat.right : 0) + 8;
+  const izq = r.right - ancho >= minIzq ? r.right - ancho : r.left;
+  lista.style.left = `${Math.max(minIzq, Math.min(izq, window.innerWidth - ancho - 8))}px`;
 }, true);
 const cerrarMenus = (ev) => document.querySelectorAll('details.menu-exportar[open]').forEach((d) => {
   if (!ev || !d.contains(ev.target) || ev.target.closest('.menu-opcion')) d.open = false;
@@ -1890,7 +1894,10 @@ async function pNota(c) {
           h('span', { class: 'nt-regla-txt' }, nombreRegla[g.codigo]),
           h('strong', {}, miles(x.reglas[g.codigo])))))) : '';
     estadosZona.replaceChildren(
-      h('div', { class: 'nt-res-total' }, h('span', { class: 'nt-res-ico' }, svgIcono('archivo')), h('strong', {}, miles(x.total)), h('span', {}, 'líneas')),
+      // filas de la tabla (una por PLU, con las inactivas): el mismo número que la tabla y el Excel exportado (2026-12-15)
+      h('div', { class: 'nt-res-total', title: `Una fila por PLU, como en la tabla y en el Excel exportado. ${miles(x.lineas ?? x.total)} líneas (CUM a facturar + contrato): una línea con 2 PLU sale en 2 filas.` },
+        h('span', { class: 'nt-res-ico' }, svgIcono('archivo')), h('strong', {}, miles(x.total)), h('span', {}, 'filas'),
+        x.lineas != null && x.lineas !== x.total ? h('span', { class: 'nota' }, `(${miles(x.lineas)} líneas)`) : null),
       item('ok', x.VALIDADO, 'validadas', 'ok', 'VALIDADO'),
       x['CON ALERTA'] ? item('alerta', x['CON ALERTA'], 'con alerta', 'alerta', 'CON ALERTA') : '',
       x.ERROR ? item('error', x.ERROR, 'con error', 'error', 'ERROR') : '',
@@ -1973,11 +1980,13 @@ async function pNota(c) {
     if (!gestionar) return;
     const pagina = () => [...document.querySelectorAll('.tabla-nt .sel-fila')];
     barraSel.replaceChildren(...[
-      h('span', { class: `sel-n${n ? '' : ' sel-ayuda'}` }, n ? `${miles(n)} ${n === 1 ? 'línea seleccionada' : 'líneas seleccionadas'}${todasFiltradas ? ' (todas las filtradas)' : ''}` : 'Seleccione líneas con la casilla para activarlas o inactivarlas'),
+      h('span', { class: `sel-n${n ? '' : ' sel-ayuda'}` }, n ? `${miles(n)} ${n === 1 ? 'línea seleccionada' : 'líneas seleccionadas'}${todasFiltradas ? ' (todas las filtradas)' : ''}` : 'Seleccione líneas con la casilla para activarlas, inactivarlas o retirarlas'),
       h('button', { type: 'button', class: 'btn sec chico', onclick: () => { todasFiltradas = false; pagina().forEach((c) => { c.checked = true; seleccion.add(c.dataset.clave); }); pintarSeleccion(); } }, 'Seleccionar esta página'),
       h('button', { type: 'button', class: 'btn sec chico', onclick: () => { todasFiltradas = true; pagina().forEach((c) => { c.checked = true; }); pintarSeleccion(); } }, `Seleccionar las ${miles(totalFiltrado)} filtradas`),
       n ? h('button', { type: 'button', class: 'btn sec chico', onclick: () => { seleccion.clear(); todasFiltradas = false; pagina().forEach((c) => { c.checked = false; }); pintarSeleccion(); } }, 'Quitar selección') : null,
       h('span', { class: 'espacio' }),
+      n ? h('button', { type: 'button', class: 'btn sec chico btn-peligro', title: 'Saca las líneas de la Maestra Tarifaria (con respaldo en «Versiones»)',
+        onclick: () => retirarLineas(n, { todas_filtradas: todasFiltradas, filtros: todasFiltradas ? tabla.filtros() : null, filas: todasFiltradas ? [] : [...seleccion].filter(Boolean) }, true) }, svgIcono('quitar'), 'Retirar') : null,
       n ? h('button', { type: 'button', class: 'btn sec chico btn-peligro', onclick: () => aplicarMasivo(false, n) }, svgIcono('quitar'), 'Inactivar') : null,
       n ? h('button', { type: 'button', class: 'btn primario chico', onclick: () => aplicarMasivo(true, n) }, svgIcono('ok'), 'Activar') : null].filter(Boolean));
   };
@@ -1994,6 +2003,21 @@ async function pNota(c) {
       seleccion.clear(); todasFiltradas = false; tabla.refrescar();
     },
   });
+  // Retiro a mano de cualquier línea (pedido del usuario, 2026-12-15): NT01 «no está en el contrato», o una que pasa las reglas por error
+  const retirarLineas = (n, datos, deSeleccion, etiqueta = '') => dialogo({
+    titulo: `Retirar ${n === 1 ? (etiqueta || 'una línea') : `${miles(n)} líneas`} de la Maestra Tarifaria`,
+    texto: 'Se retira la LÍNEA completa (CUM a facturar + contrato, con todos sus PLU); las demás líneas del mismo CUM en otros contratos no cambian. '
+      + 'Antes se guarda la Maestra Tarifaria completa como versión anterior (se consulta en «Versiones»); la línea queda en las quitadas con el motivo, '
+      + 'en auditoría, y no se vuelve a proponer. Si solo quiere dejar de usarla por un tiempo, use «Inactivar».',
+    campos: [{ nombre: 'motivo', etiqueta: 'Motivo del retiro', requerido: true, placeholder: 'Ej.: no está en el contrato de evento (NT01)' }],
+    aceptar: 'Retirar',
+    alEnviar: async (v) => {
+      const r = await api('nt_retirar_lineas', { metodo: 'POST', datos: { ...datos, motivo: v.motivo } });
+      toast(`${miles(r.lineas)} ${r.lineas === 1 ? 'línea retirada' : 'líneas retiradas'} (versión anterior ${r.version}).`);
+      if (deSeleccion) { seleccion.clear(); todasFiltradas = false; }
+      tabla.refrescar();
+    },
+  });
   const accionesFila = (f) => {
     const validarCum = async (validar) => {
       const ok = await confirmar(validar ? 'Validar CUM a mano' : 'Retirar validación del CUM',
@@ -2005,7 +2029,8 @@ async function pNota(c) {
     };
     const nt10 = f.motivos.some((m) => m.codigo === 'NT10');
     const extra = [nt10 ? ['Validar CUM a mano', () => validarCum(true), 'ok'] : null,
-      f.cum_validado_en ? [`Retirar validación del CUM (${String(f.cum_validado_en).slice(0, 10)})`, () => validarCum(false), 'quitar'] : null].filter(Boolean);
+      f.cum_validado_en ? [`Retirar validación del CUM (${String(f.cum_validado_en).slice(0, 10)})`, () => validarCum(false), 'quitar'] : null,
+      ['Retirar de la Maestra Tarifaria', () => retirarLineas(1, { filas: [String(f.id)] }, false, `la línea ${f.cum_facturar} (${lineaNT(f.contrato)})`), 'quitar']].filter(Boolean);
     // activar / inactivar por PLU + CONTRATO: cada fila es «id de la línea|PLU»
     const clave = `${f.id}|${f.plu ?? ''}`;
     const casilla = h('input', { type: 'checkbox', class: 'sel-fila', dataset: { clave }, checked: seleccion.has(clave), title: 'Seleccionar para activar / inactivar este PLU (en todos los contratos y subplanes del CUM)',
@@ -2058,8 +2083,16 @@ async function pNota(c) {
       if (!m.length) return h('div', { class: 'obs-celda' }, chip);
       const primero = m.find((x) => x.nivel === 'ERROR') || m[0];
       const nt29 = gestionar ? m.find((x) => x.codigo === 'NT29') : null;
+      const nt33 = gestionar ? m.find((x) => x.codigo === 'NT33') : null; // PLU repetido en otra línea del mismo contrato (2026-12-15)
       return h('div', { class: 'obs-celda' }, chip,
         nt29 ? botonAprobarVarios(f, nt29, () => tabla.refrescar()) : null,
+        nt33 ? h('button', { type: 'button', class: 'btn sec chico btn-peligro', title: nt33.texto, onclick: async (ev) => {
+          ev.stopPropagation();
+          if (!await confirmar('Retirar línea repetida', `Se retira de la Maestra Tarifaria la línea ${f.cum_facturar} (${lineaNT(f.contrato)}): ${nt33.texto}. `
+            + 'Antes se guarda la Maestra Tarifaria completa como versión anterior (se consulta en «Versiones»); la línea queda en las quitadas con el motivo y no se vuelve a proponer.', 'Retirar línea')) return;
+          try { const r = await api('nt_retirar_repetida', { metodo: 'POST', datos: { id: f.id } }); toast(`Línea retirada (versión anterior ${r.version}).`); tabla.refrescar(); }
+          catch (e) { toast(e.message, true); }
+        } }, svgIcono('quitar'), 'Retirar línea') : null,
         nt29 && f.plu_pendiente ? botonDejarInactivo(f, () => tabla.refrescar()) : null,
         h('div', { class: `motivo-corto ${primero.nivel === 'ERROR' ? 'error' : 'alerta-txt'}`, title: m.map((x) => `${x.codigo}: ${x.texto}`).join('\n') },
           `${primero.codigo}: ${primero.texto}`, m.length > 1 ? h('span', { class: 'nota' }, ` +${m.length - 1} más`) : null));
