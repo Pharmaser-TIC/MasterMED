@@ -653,31 +653,6 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
             '_por_plu' => count($porPlu) > 1 ? array_values($porPlu) : [],
         ];
     }
-    // NT33 (pedido del usuario, 2026-12-15): un mismo PLU activo en dos o más líneas activas del mismo contrato es el mismo producto repetido
-    // (p.ej. la línea cuyo CUM a facturar es el propio COD AUF toma por el código genérico el PLU de la línea del CUM real). Sobra la línea
-    // con el COD AUF como CUM a facturar; si no se puede saber cuál sobra, se marcan todas. Se retira con «Retirar línea».
-    if (!isset($inactivasNt['NT33'])) {
-        $porPlu = [];
-        foreach ($filas as $i => $f) if ((int) $f['activo']) foreach ($f['_plus_mt'] ?? [] as $pl => $act) if ($act === 1) $porPlu[$f['contrato'] . '|' . _u((string) $pl)][$i] = true;
-        foreach ($porPlu as $clave => $idx) {
-            if (count($idx) < 2) continue;
-            $pl = substr($clave, strpos($clave, '|') + 1);
-            $idx = array_keys($idx);
-            $sobran = array_values(array_filter($idx, fn($i) => _u((string) $filas[$i]['cum_facturar']) === _u((string) $filas[$i]['cod_auf'])));
-            if (!$sobran || count($sobran) === count($idx)) $sobran = $idx; // no se sabe cuál sobra: todas
-            foreach ($sobran as $i) {
-                $otras = array_map(fn($j) => $filas[$j]['cum_facturar'] . ($filas[$j]['cum'] && _u((string) $filas[$j]['cum']) !== _u((string) $filas[$j]['cum_facturar']) ? " (CUM {$filas[$j]['cum']})" : ''),
-                    array_values(array_diff($idx, [$i])));
-                $texto = count($sobran) < count($idx)
-                    ? "El PLU $pl ya es de la línea " . implode(', ', $otras) . ': esta línea (CUM a facturar = COD AUF) repite el mismo producto; retírela con «Retirar línea»'
-                    : "El PLU $pl también está en la línea " . implode(', ', $otras) . ' del mismo contrato: es el mismo producto; retire la que sobra con «Retirar línea»';
-                if (in_array('NT33', array_column($filas[$i]['motivos'], 'codigo'), true)) continue;
-                $filas[$i]['motivos'][] = ['codigo' => 'NT33', 'nivel' => 'ERROR', 'texto' => $texto];
-                $filas[$i]['reglas'] = trim($filas[$i]['reglas'] . ' NT33');
-                $filas[$i]['estado'] = 'ERROR';
-            }
-        }
-    }
     // guarda el estado de los PLU que entraron a la Maestra Tarifaria (o que se ajustaron solos)
     if ($pendPlu) {
         $propia = !$pdo->inTransaction();
@@ -707,16 +682,8 @@ function nt_listar(PDO $pdo, array $filtros, int $pagina, int $tam): array {
                 'contratos' => array_fill_keys(NT_CONTRATOS, 0), 'lineas_por_repetir' => count(nt_lineas_faltantes($pdo)),
                 'precio_uno' => 0, 'precio_uno_pendiente' => 0,
                 'inactivas_medicar' => count(array_filter($todas, fn($f) => (int) $f['activo'] && array_intersect(NT_CODIGOS_RETIRO, array_column($f['motivos'], 'codigo'))))];
-    // Total, estados y conteo por regla: por FILA de la tabla (una por PLU, incluidas las inactivas), igual que la tabla y el Excel
-    // exportado (pedido del usuario, 2026-12-15: el resumen decía 6.907 líneas y se exportaban 7.362). 'lineas' = CUM a facturar + contrato.
-    $porPlu = nt_filas_por_plu($todas);
-    $resumen['lineas'] = count($todas);
-    foreach ($porPlu as $f) {
-        $resumen[$f['estado']] = ($resumen[$f['estado']] ?? 0) + 1;
-        $resumen['total']++;
-        foreach (array_unique(array_column($f['motivos'], 'codigo')) as $c) $resumen['reglas'][$c] = ($resumen['reglas'][$c] ?? 0) + 1;
-    }
     foreach ($todas as $f) {
+        $resumen[$f['estado']]++;
         if ($f['estado'] !== 'INACTIVO') {
             $resumen['no_contrato'] += $f['en_contrato'] === 'NO' ? 1 : 0;
             $resumen['glosa'] += $f['precio_correcto'] === 'GLOSA TARIFA' ? 1 : 0;
@@ -731,9 +698,11 @@ function nt_listar(PDO $pdo, array $filtros, int $pagina, int $tam): array {
                 $resumen['precio_uno_pendiente'] += $f['precio1_aprobado_en'] ? 0 : 1;
             }
         }
+        if ($f['estado'] !== 'INACTIVO') $resumen['total']++;
+        foreach (array_unique(array_column($f['motivos'], 'codigo')) as $c) $resumen['reglas'][$c] = ($resumen['reglas'][$c] ?? 0) + 1;
     }
     ksort($resumen['reglas']);
-    $sel = _nt_filtrar($porPlu, $filtros);
+    $sel = _nt_filtrar(nt_filas_por_plu($todas), $filtros);
     return ['total' => count($sel), 'pagina' => $pagina, 'tam' => $tam, 'filas' => array_slice($sel, ($pagina - 1) * $tam, $tam),
             'resumen' => $resumen, 'bases_faltantes' => $calc['bases_faltantes'],
             'reglas' => $pdo->query("SELECT codigo, descripcion, severidad, accion_sugerida FROM proc_regla WHERE codigo LIKE 'NT%' AND activa = 1 ORDER BY codigo")->fetchAll()];
@@ -1009,18 +978,15 @@ function nt_validar_cum(PDO $pdo, string $cumFacturar, bool $validar, int $usuar
  * cada línea queda en nt_quitada y en auditoría (no se vuelve a proponer). $codigos / $contrato: solo esas reglas / ese contrato
  * (la migración M042 retira de una vez solo las líneas EVENTO con NT32 cuya línea CAPITA / EVENTO SAS está activa: $filtro). $usuarioId null = migración.
  */
-function nt_quitar_medicar(PDO $pdo, ?int $usuarioId, array $codigos = NT_CODIGOS_RETIRO, ?string $contrato = null, ?callable $filtro = null, ?string $manual = null): array {
-    // $manual = motivo escrito por el usuario al retirar líneas a mano (cualquier línea, activa o no, con o sin observaciones; 2026-12-15)
+function nt_quitar_medicar(PDO $pdo, ?int $usuarioId, array $codigos = NT_CODIGOS_RETIRO, ?string $contrato = null, ?callable $filtro = null): array {
     $quitar = [];
     foreach (nt_calcular($pdo, true)['filas'] as $f) {
-        if ($manual !== null ? $filtro($f)
-            : ((int) $f['activo'] && ($contrato === null || $f['contrato'] === $contrato) && (!$filtro || $filtro($f)) && array_intersect($codigos, array_column($f['motivos'], 'codigo')))) $quitar[(int) $f['id']] = $f;
+        if ((int) $f['activo'] && ($contrato === null || $f['contrato'] === $contrato) && (!$filtro || $filtro($f)) && array_intersect($codigos, array_column($f['motivos'], 'codigo'))) $quitar[(int) $f['id']] = $f;
     }
     if (!$quitar) return ['lineas' => 0, 'version' => null];
-    $nombres = ['NT27' => 'Inactiva en SIESA y MEDICAR (NT27)', 'NT30' => 'Sin PLU en SIESA ni en MEDICAR (NT30)', 'NT32' => 'Subplán que no corresponde a su combinación (NT32)',
-        'NT33' => 'PLU repetido en otra línea del mismo contrato (NT33)'];
-    $motivo = $manual !== null ? "Retiro a mano: $manual" : implode(' / ', array_intersect_key($nombres, array_flip($codigos)));
-    $v = nt_guardar_version($pdo, "Versión anterior: antes de retirar " . count($quitar) . ' líneas (' . ($manual !== null ? 'a mano' : implode(', ', $codigos)) . ')', $usuarioId,
+    $nombres = ['NT27' => 'Inactiva en SIESA y MEDICAR (NT27)', 'NT30' => 'Sin PLU en SIESA ni en MEDICAR (NT30)', 'NT32' => 'Subplán que no corresponde a su combinación (NT32)'];
+    $motivo = implode(' / ', array_intersect_key($nombres, array_flip($codigos)));
+    $v = nt_guardar_version($pdo, "Versión anterior: antes de retirar " . count($quitar) . ' líneas (' . implode(', ', $codigos) . ')', $usuarioId,
         // en MySQL ref_carga.detalle es TEXT (64 KB): con miles de líneas solo va una muestra; cada línea queda en nt_quitada y en auditoría
         ['motivo' => $motivo, 'total_quitadas' => count($quitar),
          'quitadas' => array_values(array_map(fn($f) => "{$f['cum_facturar']} ({$f['contrato']}) " . mb_substr((string) $f['plu_medicar'], 0, 60), array_slice($quitar, 0, 300, true)))]);
@@ -1029,12 +995,9 @@ function nt_quitar_medicar(PDO $pdo, ?int $usuarioId, array $codigos = NT_CODIGO
         $st->execute([$id]);
         $fila = $st->fetch();
         $cods = array_column($f['motivos'], 'codigo');
-        $mot = $manual !== null ? "Retiro a mano: $manual" . ($cods ? ' · Observaciones: ' . implode(', ', array_unique($cods)) : '')
-            : (in_array('NT33', $cods, true) && in_array('NT33', $codigos, true)
-            ? 'PLU repetido (NT33): ' . implode(' ', array_column(array_filter($f['motivos'], fn($x) => $x['codigo'] === 'NT33'), 'texto'))
-            : (in_array('NT32', $cods, true) && in_array('NT32', $codigos, true)
+        $mot = in_array('NT32', $cods, true) && in_array('NT32', $codigos, true)
             ? 'Subplán que no corresponde (NT32): ' . implode(' ', array_column(array_filter($f['motivos'], fn($x) => $x['codigo'] === 'NT32'), 'texto'))
-            : (in_array('NT30', $cods, true) ? 'Sin PLU en SIESA ni en MEDICAR (NT30)' : "Inactiva en SIESA y MEDICAR (NT27): {$f['plu_medicar']}")));
+            : (in_array('NT30', $cods, true) ? 'Sin PLU en SIESA ni en MEDICAR (NT30)' : "Inactiva en SIESA y MEDICAR (NT27): {$f['plu_medicar']}");
         insertar($pdo, 'nt_quitada', ['cum_facturar' => $fila['cum_facturar'], 'contrato' => $fila['contrato'], 'cod_auf' => $fila['cod_auf'],
             'motivo' => mb_substr($mot, 0, 250), 'carga_id' => $v['carga_id'], 'datos' => json_encode($fila, JSON_UNESCAPED_UNICODE),
             'quitado_por' => $usuarioId, 'quitado_en' => ahora()]);
@@ -1044,35 +1007,6 @@ function nt_quitar_medicar(PDO $pdo, ?int $usuarioId, array $codigos = NT_CODIGO
         auditar($usuarioId, 'NT_QUITAR', 'nt_item', $id, $fila, ['motivo' => $mot, 'version_anterior' => $v['version']]);
     }
     return ['lineas' => count($quitar), 'version' => $v['version']];
-}
-
-/** Retira UNA línea con PLU repetido (NT33), con la misma trazabilidad del retiro (versión anterior, nt_quitada, auditoría). 2026-12-15 */
-function nt_retirar_repetida(PDO $pdo, int $id, int $usuarioId): array {
-    $f = array_values(array_filter(nt_calcular($pdo, true)['filas'], fn($x) => (int) $x['id'] === $id))[0] ?? null;
-    if (!$f) throw new ErrorApi('Línea de la Maestra Tarifaria no encontrada.', 404);
-    if (!in_array('NT33', array_column($f['motivos'], 'codigo'), true)) throw new ErrorApi('Esta línea no tiene el PLU repetido (NT33): no se retira desde aquí.', 422);
-    return nt_quitar_medicar($pdo, $usuarioId, ['NT33'], null, fn($x) => (int) $x['id'] === $id);
-}
-
-/**
- * Retiro a mano (pedido del usuario, 2026-12-15): cualquier línea (p. ej. NT01 «no está en el contrato», o una que pasa las reglas
- * por error), por las filas seleccionadas («id|PLU» o id) o por todas las filtradas. Se retira la LÍNEA completa (CUM a facturar +
- * contrato, con todos sus PLU), con la misma trazabilidad: versión anterior, nt_quitada con el motivo, auditoría; no se vuelve a proponer.
- */
-function nt_retirar_lineas(PDO $pdo, array $claves, ?array $filtros, string $motivo, int $usuarioId): array {
-    $motivo = trim($motivo);
-    if ($motivo === '' || mb_strlen($motivo) > 200) throw new ErrorApi('Escriba el motivo del retiro (máximo 200 caracteres).', 422);
-    // «todas las filtradas» sin ningún filtro sería retirar toda la Maestra Tarifaria: no se permite
-    if ($filtros !== null && !array_filter($filtros, fn($v, $k) => in_array($k, NT_FILTRABLES, true) && (is_array($v) ? (bool) $v : trim((string) $v) !== ''), ARRAY_FILTER_USE_BOTH))
-        throw new ErrorApi('Para retirar «todas las filtradas» aplique primero al menos un filtro en la tabla.', 422);
-    if ($filtros !== null) $claves = array_column(_nt_filtrar(nt_filas_por_plu(nt_calcular($pdo, true)['filas']), $filtros), 'id');
-    $ids = [];
-    foreach ($claves as $c) { $id = (int) explode('|', (string) $c, 2)[0]; if ($id > 0) $ids[$id] = true; }
-    if (!$ids) throw new ErrorApi('No hay líneas seleccionadas.', 422);
-    if (count($ids) > 20000) throw new ErrorApi('Son demasiadas líneas para una sola operación.', 422);
-    $r = nt_quitar_medicar($pdo, $usuarioId, [], null, fn($f) => isset($ids[(int) $f['id']]), $motivo);
-    if (!$r['lineas']) throw new ErrorApi('Las líneas seleccionadas ya no están en la Maestra Tarifaria.', 404);
-    return $r;
 }
 
 /** Guarda la Maestra Tarifaria actual (exportación completa) como una versión del historial de la Maestra Tarifaria. */
@@ -1574,7 +1508,7 @@ function nt_guardar(PDO $pdo, array $d, int $usuarioId): array {
     }
     if ($fuera) throw new ErrorApi('No se incluye en la Maestra Tarifaria hasta que esté en el contrato. ' . implode(' · ', $fuera), 422);
     $existe = $pdo->prepare('SELECT id FROM nt_item WHERE cum_facturar = ? AND contrato = ?');
-    $creadas = []; $omitidas = []; $porAuditar = [];
+    $creadas = []; $omitidas = [];
     foreach ($lineas as $l) {
         $k = nt_contrato($l['contrato'] ?? null);
         if (!$k) throw new ErrorApi('Contrato no válido en una de las líneas.', 422);
@@ -1592,23 +1526,10 @@ function nt_guardar(PDO $pdo, array $d, int $usuarioId): array {
                 'precio_capita' => $sug['tarifa_capita'], 'precio_resultado' => $pv, 'regla' => mb_substr((string) ($calc['regla'] ?? ''), 0, 200),
                 'usuario_id' => $usuarioId, 'creado_en' => ahora()]);
         }
-        $porAuditar[] = [$nuevo, $fila + ($calc ? ['calculo' => $calc] : [])];
+        auditar($usuarioId, 'NT_CREAR', 'nt_item', $nuevo, null, $fila + ($calc ? ['calculo' => $calc] : []));
         $creadas[] = $k;
     }
     if (!$creadas) throw new ErrorApi("El CUM a facturar {$datos['cum_facturar']} ya tiene línea en: " . implode(', ', $omitidas) . '.', 409);
-    // (2026-12-15) no se agrega una línea cuyo PLU ya está en otra línea activa del mismo contrato (NT33): es el mismo producto repetido.
-    // Se deshace lo insertado aquí mismo (algunos llamadores atrapan el error sin deshacer la transacción).
-    $ids = array_column($porAuditar, 0);
-    $repetidas = array_filter(nt_calcular($pdo, true)['filas'], fn($x) => in_array((int) $x['id'], $ids, true) && in_array('NT33', array_column($x['motivos'], 'codigo'), true));
-    if ($repetidas) {
-        $marcas = implode(',', array_fill(0, count($ids), '?'));
-        foreach (['nt_precio_calculo', 'nt_item_plu'] as $t) $pdo->prepare("DELETE FROM $t WHERE nt_item_id IN ($marcas)")->execute($ids);
-        $pdo->prepare("DELETE FROM nt_item WHERE id IN ($marcas)")->execute($ids);
-        nt_calcular($pdo, true);
-        $txt = array_column(array_merge(...array_map(fn($x) => array_filter($x['motivos'], fn($m) => $m['codigo'] === 'NT33'), array_values($repetidas))), 'texto');
-        throw new ErrorApi('No se agrega a la Maestra Tarifaria: ' . preg_replace('/: esta línea.*|: es el mismo producto.*/u', '', $txt[0]) . ' (es el mismo producto; no se repite).', 409);
-    }
-    foreach ($porAuditar as [$idA, $filaA]) auditar($usuarioId, 'NT_CREAR', 'nt_item', $idA, null, $filaA);
     return ['id' => $nuevo, 'cambios' => count($creadas), 'creadas' => $creadas, 'omitidas' => $omitidas, 'lineas_repetidas' => nt_repetir_lineas($pdo, $usuarioId)];
 }
 

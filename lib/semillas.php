@@ -626,7 +626,6 @@ function semilla_reglas(PDO $pdo): void {
         ['NT04', 'Maestra Tarifaria: precio vacío o igual a 1 (el precio 1 lo puede aprobar el Administrador)', 'ERROR', 'Maestra Tarifaria', 'Digitar el precio o aprobar la excepción de precio 1'],
         ['NT05', 'Maestra Tarifaria: el CUM no está enlazado con ese COD MUTUAL',               'ERROR',  'Maestra Mutual Ser',    'Corregir el código o solicitar el enlace'],
         ['NT06', 'Maestra Tarifaria: sin COD MUTUAL',                                           'ERROR',  'Maestra Tarifaria',          'Asignar el código Mutual'],
-        ['NT33', 'Maestra Tarifaria: PLU repetido en otra línea del mismo contrato', 'ERROR', 'Maestra Tarifaria', 'Retirar la línea que repite el producto («Retirar línea»)'],
         ['NT07', 'Maestra Tarifaria: CUM no enlazado con la Maestra Mutual Ser', 'ALERTA', 'Maestra Mutual Ser', 'Solicitar a Mutual Ser el enlace del CUM con el COD MUTUAL (o corregir el COD MUTUAL de la línea)'],
         ['NT10', 'Maestra Tarifaria: CUM no encontrado en INVIMA', 'ALERTA', 'INVIMA', 'Completar el registro sanitario y su estado en la Maestra Tarifaria o validar el CUM a mano'],
         ['NT11', 'Maestra Tarifaria: CUM activo con registro no vigente y la línea sigue activa en la Maestra Tarifaria', 'ERROR', 'INVIMA', 'Inactivar en la Maestra Tarifaria (Inconsistencias pide luego inactivarlo en SIESA y MEDICAR)'],
