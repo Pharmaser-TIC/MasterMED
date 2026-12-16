@@ -464,6 +464,10 @@ $acciones = [
         $u = requerir_permiso('NT.GESTIONAR');
         return transaccion(fn() => nt_quitar_medicar(db(), $u['id']));
     }],
+    'nt_retirar_repetida' => ['POST', function () {
+        $u = requerir_permiso('NT.GESTIONAR');
+        return transaccion(fn() => nt_retirar_repetida(db(), (int) (entrada()['id'] ?? 0), $u['id']));
+    }],
     'nt_cambios' => ['GET', function () {
         requerir_permiso('NT.CONSULTAR');
         $f = fn($k) => preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) ($_GET[$k] ?? '')) ? $_GET[$k] : null;
@@ -697,6 +701,12 @@ $acciones = [
     'nt_repetir_lineas' => ['POST', function () {
         $u = requerir_permiso('NT.GESTIONAR');
         return ['lineas' => nt_repetir_lineas(db(), $u['id'])];
+    }],
+    'nt_retirar_lineas' => ['POST', function () { // retiro a mano de cualquier línea (2026-12-15)
+        $u = requerir_permiso('NT.GESTIONAR');
+        $in = entrada();
+        $filtros = !empty($in['todas_filtradas']) ? (is_array($in['filtros'] ?? null) ? $in['filtros'] : []) : null;
+        return transaccion(fn() => nt_retirar_lineas(db(), (array) ($in['filas'] ?? []), $filtros, (string) ($in['motivo'] ?? ''), $u['id']));
     }],
     'nt_activar_masivo' => ['POST', function () {
         $u = requerir_permiso('NT.GESTIONAR');
@@ -1194,7 +1204,7 @@ try {
     if ($metodo === 'POST') verificar_csrf();
     // Foto diaria de la Maestra Tarifaria antes del primer cambio del día (ver nt_foto_del_dia)
     // (solo si el usuario puede cambiarla; las aprobaciones también crean líneas en la Maestra Tarifaria)
-    if ($metodo === 'POST' && in_array($nombre, ['nt_quitar_medicar', 'nt_tomar_invima', 'nt_validar_cum', 'nt_precio_uno_aprobar', 'nt_repetir_lineas', 'nt_guardar', 'nt_importar', 'nt_activar_masivo', 'sol_resolver'], true)
+    if ($metodo === 'POST' && in_array($nombre, ['nt_quitar_medicar', 'nt_retirar_repetida', 'nt_retirar_lineas', 'nt_tomar_invima', 'nt_validar_cum', 'nt_precio_uno_aprobar', 'nt_repetir_lineas', 'nt_guardar', 'nt_importar', 'nt_activar_masivo', 'sol_resolver'], true)
         && ($ua = usuario_actual()) && array_intersect(['NT.GESTIONAR', 'CATALOGO.EDITAR'], permisos_de((int) $ua['id']))) {
         try { nt_foto_del_dia(db(), (int) $ua['id']); } catch (Throwable $e) { error_log('[nt_foto_del_dia] ' . $e); }
     }
