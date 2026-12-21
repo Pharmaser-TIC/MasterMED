@@ -1053,7 +1053,24 @@ function sol_revertir_rechazo(PDO $pdo, string $tipo, string $clave, string $mot
     $motivo = trim($motivo);
     if ($motivo === '') throw new ErrorApi('Escriba por qué se revierte el rechazo (queda en auditoría).', 422);
     $a = _sol_ultima($pdo, $tipo, _u($clave));
-    if (!$a || $a['estado'] !== 'RECHAZADA') throw new ErrorApi('No hay un rechazo vigente para revertir.', 409);
+    if (!$a || $a['estado'] !== 'RECHAZADA') {
+        // (2026-12-21) el registro quedó RECHAZADO en el catálogo pero no hay una aprobación rechazada con su clave actual (p.ej. al COD GEN
+        // le cambiaron el código después del rechazo: 4598 → 4598M). Se aprueba directo en el catálogo y queda en auditoría.
+        [$tabla, $col] = ['MOLECULA' => ['cat_molecula', 'cod_gen_audifarma'], 'LABORATORIO' => ['cat_laboratorio', 'nombre'],
+            'PRESENTACION' => ['cat_presentacion', 'presentacion_agrupada']][$tipo];
+        $st = $pdo->prepare("SELECT * FROM $tabla WHERE UPPER(TRIM($col)) = ?");
+        $st->execute([_u($clave)]);
+        $r = $st->fetch();
+        if (!$r || $r['aprobacion'] !== 'RECHAZADO') throw new ErrorApi('No hay un rechazo vigente para revertir.', 409);
+        $pdo->prepare("UPDATE $tabla SET aprobacion = NULL, activo = 1 WHERE id = ?")->execute([$r['id']]);
+        auditar($usuarioId, 'APROBACION_REVERTIR', $tabla, (int) $r['id'], ['aprobacion' => 'RECHAZADO', 'activo' => (int) $r['activo']],
+            ['aprobacion' => 'APROBADO', 'activo' => 1, 'motivo' => $motivo, 'tipo' => $tipo, 'clave' => $r[$col]]);
+        $lotes = $pdo->prepare("SELECT DISTINCT i.lote_id FROM proc_lote_item i JOIN proc_lote l ON l.id = i.lote_id WHERE l.estado IN ('BORRADOR', 'VALIDADA')
+                                 AND (UPPER(i.codigo_generico_audifarma) = ? OR UPPER(i.laboratorio) = ?)");
+        $lotes->execute([_u($clave), _u($clave)]);
+        foreach ($lotes->fetchAll(PDO::FETCH_COLUMN) as $l) sol_validar($pdo, (int) $l, $usuarioId);
+        return ['aprobada' => true, 'resultado' => null];
+    }
     $pdo->prepare("UPDATE proc_aprobacion SET estado = 'PENDIENTE' WHERE id = ?")->execute([$a['id']]);
     auditar($usuarioId, 'APROBACION_REVERTIR', 'proc_aprobacion', (int) $a['id'],
         ['estado' => 'RECHAZADA', 'motivo' => $a['motivo'], 'resuelto_por' => $a['resuelto_por'], 'resuelto_en' => $a['resuelto_en']],
