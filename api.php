@@ -656,7 +656,8 @@ $acciones = [
         return ['pendientes' => $filtro(sol_aprobaciones(db())),
                 'resueltas' => array_slice($filtro(array_merge(sol_aprobaciones(db(), 'APROBADA'), sol_aprobaciones(db(), 'RECHAZADA'))), 0, 100),
                 'clasif_pendientes' => (int) db()->query("SELECT COUNT(*) FROM proc_aprobacion WHERE tipo = 'CLASIF_TECNICA' AND estado = 'PENDIENTE'")->fetchColumn(),
-                'solo_clasificacion' => $tipos === ['CLASIF_TECNICA'], 'puede_clasificar' => $tipos === true || in_array('CLASIF_TECNICA', $tipos, true)];
+                'solo_clasificacion' => $tipos === ['CLASIF_TECNICA'], 'puede_clasificar' => $tipos === true || in_array('CLASIF_TECNICA', $tipos, true),
+                'listas_clasif' => ['riesgo_dm' => MOLECULA_LISTAS['riesgo_dm'], 'gestion_bodega' => MOLECULA_LISTAS['gestion_bodega']]]; // corrección del químico (2026-12-18)
     }],
     'sol_resolver' => ['POST', function () {
         $u = requerir_login();
@@ -667,6 +668,12 @@ $acciones = [
         requerir_permiso($tipo === 'CLASIF_TECNICA' ? 'CLASIFICACION.APROBAR' : 'CATALOGO.EDITAR');
         return transaccion(fn() => sol_resolver(db(), (int) ($in['id'] ?? 0), !empty($in['aprobar']), is_array($in['ajustes'] ?? null) ? $in['ajustes'] : [],
             (string) ($in['motivo'] ?? ''), $u['id']));
+    }],
+    // revertir un rechazo y aprobar (2026-12-18): p.ej. COD GEN rechazado «por duplicado» que el Administrador revisa y está correcto
+    'sol_revertir_rechazo' => ['POST', function () {
+        $u = requerir_permiso('CATALOGO.EDITAR');
+        $in = entrada();
+        return transaccion(fn() => sol_revertir_rechazo(db(), (string) ($in['tipo'] ?? ''), (string) ($in['clave'] ?? ''), (string) ($in['motivo'] ?? ''), $u['id']));
     }],
     // aprobación masiva de la clasificación técnica por plantilla (2026-12-11)
     'clasif_plantilla' => ['GET', function () {
@@ -707,6 +714,16 @@ $acciones = [
         $in = entrada();
         $filtros = !empty($in['todas_filtradas']) ? (is_array($in['filtros'] ?? null) ? $in['filtros'] : []) : null;
         return transaccion(fn() => nt_retirar_lineas(db(), (array) ($in['filas'] ?? []), $filtros, (string) ($in['motivo'] ?? ''), $u['id']));
+    }],
+    // Códigos de laboratorio de PLU ya creados que no son de un laboratorio activo (eliminados o inactivos por repetidos): se les
+    // asigna el laboratorio activo que corresponde, sin modificar el PLU (pedido del usuario, 2026-12-18)
+    'nt_laboratorios_plu' => ['GET', function () {
+        requerir_permiso('CATALOGO.EDITAR');
+        return ['codigos' => nt_laboratorios_plu(db()), 'laboratorios' => db()->query('SELECT nombre FROM cat_laboratorio WHERE activo = 1 ORDER BY nombre')->fetchAll(PDO::FETCH_COLUMN)];
+    }],
+    'nt_laboratorio_plu_asignar' => ['POST', function () {
+        $u = requerir_permiso('CATALOGO.EDITAR');
+        return transaccion(fn() => nt_laboratorio_plu_asignar(db(), entrada(), $u['id']));
     }],
     'nt_activar_masivo' => ['POST', function () {
         $u = requerir_permiso('NT.GESTIONAR');
@@ -778,6 +795,27 @@ $acciones = [
     'laboratorio_guardar' => ['POST', function () {
         $u = requerir_permiso('CATALOGO.EDITAR');
         return ['registro' => transaccion(fn() => laboratorio_guardar(db(), entrada(), $u['id']))];
+    }],
+    // laboratorios activos repetidos: verlos y dejar uno solo (pedido del usuario, 2026-12-18)
+    'laboratorio_repetidos' => ['GET', function () {
+        requerir_permiso('CATALOGO.EDITAR');
+        return ['filas' => laboratorio_repetidos(db())];
+    }],
+    // conteos de las tarjetas de Catálogos › Laboratorios (2026-12-18): códigos de PLU por origen y grupos de repetidos
+    'laboratorio_resumen' => ['GET', function () {
+        requerir_permiso('CATALOGO.EDITAR');
+        $plu = [];
+        foreach (nt_laboratorios_plu(db()) as $c) {
+            $plu[$c['origen']]['codigos'] = ($plu[$c['origen']]['codigos'] ?? 0) + 1;
+            $plu[$c['origen']]['filas'] = ($plu[$c['origen']]['filas'] ?? 0) + $c['filas'];
+        }
+        $rep = laboratorio_repetidos(db());
+        return ['plu' => $plu, 'repetidos' => ['grupos' => count(array_unique(array_column($rep, 'grupo'))), 'laboratorios' => count($rep)]];
+    }],
+    'laboratorio_unificar' => ['POST', function () {
+        $u = requerir_permiso('CATALOGO.EDITAR');
+        $in = entrada();
+        return transaccion(fn() => laboratorio_unificar(db(), (int) ($in['conservar'] ?? 0), (array) ($in['quitar'] ?? []), $u['id']));
     }],
     'presentacion_guardar' => ['POST', function () {
         $u = requerir_permiso('CATALOGO.EDITAR');
@@ -1204,7 +1242,7 @@ try {
     if ($metodo === 'POST') verificar_csrf();
     // Foto diaria de la Maestra Tarifaria antes del primer cambio del día (ver nt_foto_del_dia)
     // (solo si el usuario puede cambiarla; las aprobaciones también crean líneas en la Maestra Tarifaria)
-    if ($metodo === 'POST' && in_array($nombre, ['nt_quitar_medicar', 'nt_retirar_repetida', 'nt_retirar_lineas', 'nt_tomar_invima', 'nt_validar_cum', 'nt_precio_uno_aprobar', 'nt_repetir_lineas', 'nt_guardar', 'nt_importar', 'nt_activar_masivo', 'sol_resolver'], true)
+    if ($metodo === 'POST' && in_array($nombre, ['nt_quitar_medicar', 'nt_retirar_repetida', 'nt_retirar_lineas', 'nt_tomar_invima', 'nt_validar_cum', 'nt_precio_uno_aprobar', 'nt_repetir_lineas', 'nt_guardar', 'nt_importar', 'nt_activar_masivo', 'nt_laboratorio_plu_asignar', 'laboratorio_unificar', 'sol_resolver', 'sol_revertir_rechazo'], true)
         && ($ua = usuario_actual()) && array_intersect(['NT.GESTIONAR', 'CATALOGO.EDITAR'], permisos_de((int) $ua['id']))) {
         try { nt_foto_del_dia(db(), (int) $ua['id']); } catch (Throwable $e) { error_log('[nt_foto_del_dia] ' . $e); }
     }

@@ -15,6 +15,7 @@ require_once __DIR__ . '/reglas.php';
 require_once __DIR__ . '/datos.php';
 require_once __DIR__ . '/lectores_bases.php';
 require_once __DIR__ . '/xlsx_writer.php';
+require_once __DIR__ . '/catalogos_admin.php'; // laboratorio_clave / laboratorio_activo_por_nombre (columna LABORATORIO)
 
 /** Columnas digitadas de la Maestra Tarifaria (las que se editan, importan y exportan). */
 const NT_CAMPOS = ['cum', 'cum_facturar', 'contrato', 'fecha', 'cod_auf', 'tipo_producto', 'descripcion', 'cod_gen_siesa', 'nuevo_cod_mutual',
@@ -245,12 +246,16 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
     $codGen = array_fill_keys(array_map('_u', $pdo->query('SELECT cod_gen_audifarma FROM cat_molecula')->fetchAll(PDO::FETCH_COLUMN)), true);
     $posNoPos = [];
     $molCat = []; // COD GEN (moléculas) por COD AUF: descripción y COD GEN SIESA (= Cód. Medicar), que no se editan en la Maestra Tarifaria
-    foreach ($pdo->query('SELECT cod_gen_audifarma, pos_no_pos, descripcion_general, codigo_medicar, clasificacion_entrega, riesgo_dm, gestion_bodega FROM cat_molecula') as $r) {
+    foreach ($pdo->query('SELECT cod_gen_audifarma, pos_no_pos, descripcion_general, codigo_medicar, clasificacion_entrega, riesgo_dm, gestion_bodega, cantidad_tope FROM cat_molecula') as $r) {
         $posNoPos[_u($r['cod_gen_audifarma'])] = $r['pos_no_pos'];
         // [3] [4]: tipo de riesgo DM y gestión Bodega / SAF del COD GEN (pedido del usuario, 2026-12-11), solo informativos en la Maestra Tarifaria
         $molCat[_u($r['cod_gen_audifarma'])] = [mb_strtoupper(trim((string) $r['descripcion_general'])) ?: null, trim((string) $r['codigo_medicar']) ?: null,
-            trim((string) $r['clasificacion_entrega']) ?: null, trim((string) $r['riesgo_dm']) ?: null, trim((string) $r['gestion_bodega']) ?: null];
+            trim((string) $r['clasificacion_entrega']) ?: null, trim((string) $r['riesgo_dm']) ?: null, trim((string) $r['gestion_bodega']) ?: null,
+            trim((string) $r['cantidad_tope']) ?: null]; // [5] cantidad tope del COD GEN (pedido del usuario, 2026-12-18)
     }
+    // Laboratorio (pedido del usuario, 2026-12-18): el código es el último número del PLU (COD_PRES_LAB); el nombre sale del catálogo
+    // Laboratorios (código eliminado o inactivo por repetido: el laboratorio activo que le corresponde, ver nt_laboratorio_resolver)
+    $labResolver = nt_laboratorio_resolver($pdo);
     // Catálogo de subplanes: clasificación CAPITA / EVENTO (fase 7D)
     $subplanCat = [];
     foreach ($pdo->query('SELECT nombre, clasificacion, fuente, activo FROM cat_subplan') as $r) $subplanCat[_u($r['nombre'])] = $r;
@@ -610,6 +615,16 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
         $siesaLinea['clasificacion_entrega'] = $molCat[$e][2] ?? null;
         $siesaLinea['riesgo_dm'] = $molCat[$e][3] ?? null;
         $siesaLinea['gestion_bodega'] = $molCat[$e][4] ?? null;
+        $siesaLinea['cantidad_tope'] = $molCat[$e][5] ?? null;
+        // laboratorio: por el PLU de cada fila; la línea sin PLU en SIESA (recién creada) usa el que se guardó al crearla
+        $labGuardado = trim((string) ($it['laboratorio_codigo'] ?? '')) ?: null;
+        $labDe = fn($plu) => $labResolver(nt_laboratorio_de_plu((string) $plu) ?? $labGuardado);
+        foreach ($porPlu as $plu => &$x) $x += $labDe($plu);
+        unset($x);
+        $labsLinea = array_values(array_unique(array_filter(array_column($porPlu, 'laboratorio_codigo'), fn($c) => $c !== null)));
+        $siesaLinea += count($labsLinea) > 1
+            ? ['laboratorio_codigo' => implode(', ', $labsLinea), 'laboratorio' => implode(', ', array_unique(array_filter(array_column($porPlu, 'laboratorio'))))]
+            : $labDe($porPlu ? array_key_first($porPlu) : '');
         // Un PLU por fila; el activar / inactivar es por PLU + CONTRATO: el PLU inactivo de una línea activa sale INACTIVO en su fila,
         // sin reglas (la línea se sigue validando con sus demás PLU)
         if (count($porPlu) > 1) foreach ($porPlu as $plu => &$x) {
@@ -788,6 +803,121 @@ function _nt_plus_de_linea(array $items, string $codGen, array $est): array {
     return $out;
 }
 
+/** Código del laboratorio en un PLU COD_PRES_LAB (o COD_PRES_LAB_C): el tercer número, sin ceros a la izquierda; null si no tiene esa forma. */
+function nt_laboratorio_de_plu(string $plu): ?string {
+    return preg_match('/^[^_]+_[^_]+_0*(\d{1,6})(_|$)/', trim($plu), $m) ? $m[1] : null;
+}
+
+/**
+ * Resuelve el código de laboratorio de un PLU al laboratorio que se muestra en la Maestra Tarifaria (pedido del usuario, 2026-12-18).
+ * El PLU nunca se modifica. Orden:
+ *  1) CATALOGO: código de un laboratorio ACTIVO: ese.
+ *  2) ASIGNADO: código asignado a mano o al dejar uno solo de unos repetidos (cat_laboratorio_plu): el laboratorio activo elegido.
+ *  3) REPETIDO: código de un laboratorio INACTIVO cuyo nombre es el de un activo (sin puntos, espacios ni S.A./S.A.S.): el activo.
+ *  4) SIESA: el MED-LABORATORIO del Maestro SIESA para los PLU con ese código es el de un laboratorio activo: el activo.
+ *  5) SIESA_NOMBRE: hay MED-LABORATORIO en SIESA pero no es igual a ningún activo: el nombre de SIESA con el código del PLU.
+ *  6) INACTIVO: el nombre del laboratorio inactivo con su código. 7) SIN_CATALOGO: el código sin nombre.
+ * Devuelve laboratorio_codigo (el del laboratorio activo), laboratorio, laboratorio_codigo_plu (el del PLU) y laboratorio_origen.
+ */
+function nt_laboratorio_resolver(PDO $pdo): callable {
+    $activos = []; $inactivos = []; $porBase = []; $porId = [];
+    foreach ($pdo->query('SELECT id, codigo, nombre, activo FROM cat_laboratorio ORDER BY id') as $r) {
+        $x = ['codigo' => (string) (int) $r['codigo'], 'nombre' => mb_strtoupper(trim((string) $r['nombre']))];
+        $porId[(int) $r['id']] = $x + ['activo' => (int) $r['activo']];
+        if ((int) $r['activo']) { $activos[(int) $r['codigo']] = $x; $porBase[laboratorio_base($r['nombre'])][] = $x; }
+        else $inactivos[(int) $r['codigo']] ??= $x;
+    }
+    $asignados = [];
+    foreach ($pdo->query('SELECT codigo_plu, laboratorio_id FROM cat_laboratorio_plu') as $r) {
+        $l = $porId[(int) $r['laboratorio_id']] ?? null;
+        if ($l && $l['activo']) $asignados[(int) $r['codigo_plu']] = $l;
+    }
+    // MED-LABORATORIO del Maestro SIESA por código de laboratorio del PLU (el nombre más usado), solo de los códigos sin laboratorio activo
+    $siesa = [];
+    $carga = function_exists('_carga_vigente') ? _carga_vigente($pdo, 'MAESTRO_SIESA') : null;
+    if ($carga) {
+        $st = $pdo->prepare("SELECT referencia, laboratorio FROM ref_siesa_item WHERE carga_id = ? AND laboratorio IS NOT NULL AND laboratorio <> ''");
+        $st->execute([$carga]);
+        foreach ($st as $r) {
+            $c = nt_laboratorio_de_plu((string) $r['referencia']);
+            if ($c === null || isset($activos[(int) $c])) continue;
+            $nom = mb_strtoupper(trim(preg_replace('/\s+/u', ' ', (string) $r['laboratorio'])));
+            $siesa[(int) $c][$nom] = ($siesa[(int) $c][$nom] ?? 0) + 1;
+        }
+        foreach ($siesa as &$v) { arsort($v); $v = (string) array_key_first($v); }
+        unset($v);
+    }
+    $cache = [];
+    return function (?string $codigo) use ($activos, $inactivos, $porBase, $asignados, $siesa, &$cache): array {
+        if ($codigo === null || $codigo === '') return ['laboratorio_codigo' => null, 'laboratorio' => null, 'laboratorio_codigo_plu' => null, 'laboratorio_origen' => null];
+        $n = (int) $codigo;
+        return $cache[$n] ??= (function () use ($n, $activos, $inactivos, $porBase, $asignados, $siesa) {
+            $base = ['laboratorio_codigo_plu' => (string) $n, 'laboratorio_siesa' => $siesa[$n] ?? null];
+            $es = fn($l, $o) => ['laboratorio_codigo' => $l['codigo'], 'laboratorio' => $l['nombre'], 'laboratorio_origen' => $o] + $base;
+            if ($l = $activos[$n] ?? null) return $es($l, 'CATALOGO');
+            if ($l = $asignados[$n] ?? null) return $es($l, 'ASIGNADO');
+            $i = $inactivos[$n] ?? null;
+            if ($i && ($l = laboratorio_por_base($porBase, $i['nombre']))) return $es($l, 'REPETIDO');
+            if (isset($siesa[$n]) && ($l = laboratorio_por_base($porBase, $siesa[$n]))) return $es($l, 'SIESA');
+            if (isset($siesa[$n])) return ['laboratorio_codigo' => (string) $n, 'laboratorio' => $siesa[$n], 'laboratorio_origen' => 'SIESA_NOMBRE'] + $base;
+            if ($i) return ['laboratorio_codigo' => (string) $n, 'laboratorio' => $i['nombre'], 'laboratorio_origen' => 'INACTIVO'] + $base;
+            return ['laboratorio_codigo' => (string) $n, 'laboratorio' => null, 'laboratorio_origen' => 'SIN_CATALOGO'] + $base;
+        })();
+    };
+}
+
+/**
+ * Códigos de laboratorio de los PLU de la Maestra Tarifaria que no son de un laboratorio activo: los que no están en el catálogo
+ * (por asignar), los asignados a mano y los inactivos. Con filas, ejemplos y el laboratorio que se muestra.
+ */
+function nt_laboratorios_plu(PDO $pdo): array {
+    $por = [];
+    foreach (nt_filas_por_plu(nt_calcular($pdo)['filas']) as $f) {
+        $o = $f['laboratorio_origen'] ?? null;
+        if (!in_array($o, ['SIN_CATALOGO', 'SIESA_NOMBRE', 'INACTIVO', 'ASIGNADO', 'SIESA', 'REPETIDO'], true)) continue;
+        $c = (string) $f['laboratorio_codigo_plu'];
+        $por[$c] ??= ['codigo_plu' => $c, 'origen' => $o, 'laboratorio' => $f['laboratorio'], 'laboratorio_codigo' => $f['laboratorio_codigo'], 'laboratorio_siesa' => $f['laboratorio_siesa'] ?? null, 'filas' => 0, 'ejemplos' => []];
+        $por[$c]['filas']++;
+        if (count($por[$c]['ejemplos']) < 3) $por[$c]['ejemplos'][] = trim(($f['plu'] ?? '') . ' · ' . ($f['descripcion_siesa'] ?? $f['descripcion'] ?? ''));
+    }
+    $orden = ['SIN_CATALOGO' => 0, 'SIESA_NOMBRE' => 1, 'INACTIVO' => 2, 'ASIGNADO' => 3, 'SIESA' => 4, 'REPETIDO' => 5];
+    usort($por, fn($a, $b) => [$orden[$a['origen']], -$a['filas']] <=> [$orden[$b['origen']], -$b['filas']]);
+    return array_values($por);
+}
+
+/**
+ * Asigna (o quita, con laboratorio vacío) el laboratorio ACTIVO de un código de PLU que no es de un laboratorio activo
+ * (pedido del usuario, 2026-12-18). No toca los PLU ni el catálogo de laboratorios; queda en auditoría.
+ */
+function nt_laboratorio_plu_asignar(PDO $pdo, array $in, int $usuarioId): array {
+    $raw = trim((string) ($in['codigo_plu'] ?? ''));
+    if (!preg_match('/^\d{1,6}$/', $raw)) throw new ErrorApi('El código de laboratorio del PLU debe ser numérico.', 422);
+    $codigo = (string) (int) $raw;
+    foreach ($pdo->query('SELECT codigo, nombre FROM cat_laboratorio WHERE activo = 1') as $r) {
+        if ((int) $r['codigo'] === (int) $codigo) throw new ErrorApi("El código $codigo ya es del laboratorio activo «{$r['nombre']}»: no se reasigna.", 409);
+    }
+    $st = $pdo->prepare('SELECT * FROM cat_laboratorio_plu WHERE codigo_plu = ?');
+    $st->execute([$codigo]);
+    $antes = $st->fetch() ?: null;
+    $nombre = trim((string) ($in['laboratorio'] ?? ''));
+    if ($nombre === '') { // quitar la asignación
+        if (!$antes) throw new ErrorApi("El código $codigo no tiene laboratorio asignado.", 404);
+        $pdo->prepare('DELETE FROM cat_laboratorio_plu WHERE id = ?')->execute([$antes['id']]);
+        auditar($usuarioId, 'LAB_PLU_QUITAR', 'cat_laboratorio_plu', (int) $antes['id'], $antes, null);
+        nt_calcular($pdo, true);
+        return ['codigo_plu' => $codigo, 'laboratorio' => null];
+    }
+    $l = laboratorio_activo_por_nombre($pdo, $nombre);
+    if (!$l) throw new ErrorApi("«{$nombre}» no es un laboratorio activo del catálogo: elíjalo de la lista.", 422);
+    if ($antes) {
+        $pdo->prepare('UPDATE cat_laboratorio_plu SET laboratorio_id = ?, actualizado_por = ?, actualizado_en = ? WHERE id = ?')->execute([$l['id'], $usuarioId, ahora(), $antes['id']]);
+        $id = (int) $antes['id'];
+    } else $id = insertar($pdo, 'cat_laboratorio_plu', ['codigo_plu' => $codigo, 'laboratorio_id' => $l['id'], 'actualizado_por' => $usuarioId, 'actualizado_en' => ahora()]);
+    auditar($usuarioId, 'LAB_PLU_ASIGNAR', 'cat_laboratorio_plu', $id, $antes, ['codigo_plu' => $codigo, 'laboratorio_id' => $l['id'], 'laboratorio' => $l['nombre'], 'codigo' => $l['codigo']]);
+    nt_calcular($pdo, true);
+    return ['codigo_plu' => $codigo, 'laboratorio' => $l['nombre'], 'laboratorio_codigo' => $l['codigo']];
+}
+
 /** PLU principal de una línea sin PLU activo: el del COD AUF / COD GEN de la línea (prefijo) o el primero. */
 function _nt_plu_principal(array $plus, array $prefijos): string {
     foreach ($plus as $p) if (in_array(explode('_', (string) $p)[0], array_filter($prefijos), true)) return (string) $p;
@@ -833,7 +963,7 @@ function _nt_medicar(array $plus, string $cum, array $subplanes, array $medPlu, 
 }
 
 /** Columnas de la Maestra Tarifaria que se pueden filtrar. */
-const NT_FILTRABLES = ['contrato_vista', 'cum', 'cum_facturar', 'fecha', 'cod_auf', 'tipo_producto', 'clasificacion_entrega', 'riesgo_dm', 'gestion_bodega', 'descripcion', 'cod_gen_siesa', 'cod_mutual',
+const NT_FILTRABLES = ['contrato_vista', 'cum', 'cum_facturar', 'fecha', 'cod_auf', 'tipo_producto', 'clasificacion_entrega', 'riesgo_dm', 'gestion_bodega', 'cantidad_tope', 'laboratorio', 'laboratorio_codigo', 'descripcion', 'cod_gen_siesa', 'cod_mutual',
     'contrato_evento', 'referencia_siesa', 'descripcion_siesa', 'atc', 'ffm_rips', 'umm_rips', 'upr_rips', 'medicar', 'plu_medicar', 'subplan', 'clasificacion',
     'precio_venta', 'iva', 'contrato', 'en_contrato', 'precio_correcto', 'cum_codigo', 'estado', 'reglas',
     'precio_final', 'precio_contrato', 'precio_maximo', 'precio_regulado', 'cumple_regulado', 'tarifa_capita', 'precio_capita_ok', 'activo_estado'];
@@ -1490,6 +1620,8 @@ function nt_guardar(PDO $pdo, array $d, int $usuarioId): array {
     $lineas = $id === 0 && is_array($d['lineas'] ?? null) && $d['lineas'] ? array_values($d['lineas']) : null;
     if ($lineas) $d['contrato'] = $lineas[0]['contrato'] ?? null;
     $datos = _nt_normalizar($d, $id === 0);
+    // línea que nace de una creación: guarda el código del laboratorio elegido (2026-12-18), hasta que SIESA tenga el PLU
+    if ($id === 0 && preg_match('/^\d{1,6}$/', trim((string) ($d['laboratorio_codigo'] ?? '')))) $datos['laboratorio_codigo'] = trim((string) $d['laboratorio_codigo']);
     if ($id) {
         $st = $pdo->prepare('SELECT * FROM nt_item WHERE id = ?');
         $st->execute([$id]);
@@ -1893,7 +2025,7 @@ function nt_exportar(PDO $pdo, string $destino, array $filtros = [], bool $soloE
     $enc = ['ESTADO', 'FECHA DE CREACION', 'CONTRATO', 'SUBPLAN', 'CUM', 'CUM FACTURAR', 'COD AUF', 'TIPO PRODUCTO', 'DESCRIPCION', 'COD GEN SIESA',
             'PLU', 'DESCRIPCION COMPLETA', 'ATC', 'COD MUTUAL', 'CONTRATO EVENTO', "PRECIO DE VENTA $anio", 'IVA', 'PRECIO FINAL + IVA', '¿ESTA EN EL CONTRATO?',
             'PRECIO CONTRATO', '¿PRECIO CORRECTO - M?', 'PRECIO REGULADO', 'FORMA FARMACEUTICA RIPS', 'CONCENTRACION RIPS', 'UNIDAD MEDIDA RIPS',
-            'CLASIFICACION DE ENTREGA', 'TIPOS DE RIESGOS DM', 'GESTION BODEGA O SAF', 'OBSERVACIONES'];
+            'CLASIFICACION DE ENTREGA', 'TIPOS DE RIESGOS DM', 'GESTION BODEGA O SAF', 'CANTIDAD TOPE', 'LABORATORIO', 'CODIGO LABORATORIO', 'OBSERVACIONES'];
     if ($soloErrores) $enc[] = 'CÓMO CORREGIR';
     $accion = $pdo->query("SELECT codigo, accion_sugerida FROM proc_regla WHERE codigo LIKE 'NT%'")->fetchAll(PDO::FETCH_KEY_PAIR);
     $num = fn($v) => $v === null || $v === '' ? null : (float) $v;
@@ -1909,7 +2041,7 @@ function nt_exportar(PDO $pdo, string $destino, array $filtros = [], bool $soloE
                    $num($f['precio_venta']), $num($f['iva']), $num($f['precio_final']), $f['en_contrato'],
                    $f['precio_contrato'] === null ? ($f['contrato'] === 'CAPITA' ? 'NO ESTA EN EL LISTADO CAPITA' : 'NO ESTA EN EL CONTRATO') : $num($f['precio_contrato']),
                    $num($f['precio_maximo']), $num($f['precio_regulado']), $f['ffm_rips'], $f['umm_rips'], $f['upr_rips'], $f['clasificacion_entrega'],
-                   $f['riesgo_dm'], $f['gestion_bodega'], $obs,
+                   $f['riesgo_dm'], $f['gestion_bodega'], $f['cantidad_tope'] ?? null, $f['laboratorio'] ?? null, $f['laboratorio_codigo'] ?? null, $obs,
                    ...($soloErrores ? [implode(' · ', array_unique(array_map(fn($m) => "{$m['codigo']}: " . ($accion[$m['codigo']] ?? ''), $f['motivos'])))] : [])];
         }
     })();

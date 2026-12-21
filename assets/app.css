@@ -866,3 +866,36 @@ dialog.ancho-nt { width: min(980px, calc(100vw - 32px)); }
   .app.menu-plegado .menu a { justify-content: center; padding: 9px 0; }
 }
 @media (max-width: 900px) { .menu-plegar { display: none; } }
+/* Tarjetas de acción (Catálogos › Laboratorios, 2026-12-18): como los indicadores de Inicio, clicables */
+.tarjetas-accion { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); margin: 4px 0 14px; }
+.tarjeta-accion { width: 100%; text-align: left; font: inherit; cursor: pointer; align-items: center; }
+.tarjeta-accion:hover { border-color: var(--primario); transform: translateY(-1px); }
+.tarjeta-accion:focus-visible { outline: 2px solid var(--primario); outline-offset: 2px; }
+.tarjeta-accion-txt { flex: 1; min-width: 0; }
+.tarjeta-accion-tit { font-weight: 700; font-size: 14px; color: var(--texto); }
+.tarjeta-accion-num { display: flex; align-items: baseline; gap: 8px; margin-top: 2px; }
+.tarjeta-accion-num .valor { font-size: 24px; }
+.tarjeta-accion-ir { font-size: 26px; color: var(--suave); line-height: 1; padding-left: 4px; }
+.tarjeta-accion:hover .tarjeta-accion-ir { color: var(--primario); }
+.tarjeta-accion .kpi-pie { white-space: normal; overflow: visible; text-overflow: clip; }
+/* Tarjetas y ventanas de laboratorios más compactas (2026-12-18, pedido del usuario: más pequeñas y letra menor) */
+.tarjeta-accion { padding: 8px 12px; gap: 10px; }
+.tarjeta-accion .kpi-icono { width: 34px; height: 34px; }
+.tarjeta-accion .kpi-icono svg { width: 18px; height: 18px; }
+.tarjeta-accion-tit { font-size: 13px; }
+.tarjeta-accion-num { gap: 6px; margin-top: 0; }
+.tarjeta-accion-num .valor { font-size: 18px; }
+.tarjeta-accion .etq { font-size: 12px; }
+.tarjeta-accion .kpi-pie { margin-top: 2px; }
+.tarjeta-accion-ir { font-size: 20px; }
+.tarjetas-accion { margin: 2px 0 10px; gap: 10px; }
+.panel-lab { display: grid; gap: 8px; }
+.panel-lab .resumen-estados { gap: 6px; }
+.panel-lab table { font-size: 12px; }
+.panel-lab th, .panel-lab td { padding: 3px 8px; vertical-align: middle; white-space: nowrap; }
+.panel-lab td:nth-child(4) { white-space: normal; min-width: 220px; max-width: 360px; }
+.panel-lab td.corta { max-width: 340px; overflow: hidden; text-overflow: ellipsis; }
+.panel-lab .chip { font-size: 11px; padding: 1px 8px; }
+.panel-lab tr.grupo-par td { background: #f7f9fb; }
+#dialogo-form:has(.panel-lab) .form-encabezado h2 { font-size: 18px; }
+#dialogo-form:has(.panel-lab) .form-encabezado .nota { font-size: 12px; }

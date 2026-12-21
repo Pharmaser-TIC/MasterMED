@@ -120,6 +120,21 @@ function _sol_nt_propuesta($d): ?array {
 }
 
 /** ¿Los datos de una aprobación son los mismos? (para no volver a enviar lo que el Administrador ya rechazó sin cambios) */
+/**
+ * Código del laboratorio de una inclusión en la Maestra Tarifaria (2026-12-18): el que traía la creación; si el laboratorio era nuevo
+ * (se aprobó después) o la solicitud es anterior al cambio, se busca por el nombre o por el producto del lote con ese CUM.
+ */
+function _sol_laboratorio_codigo(PDO $pdo, array $d): ?string {
+    if (preg_match('/^\d{1,6}$/', trim((string) ($d['_laboratorio_codigo'] ?? '')))) return trim((string) $d['_laboratorio_codigo']);
+    $nombre = trim((string) ($d['_laboratorio'] ?? ''));
+    if ($nombre === '' && ($cum = trim((string) ($d['cum_facturar'] ?? ''))) !== '') {
+        $st = $pdo->prepare("SELECT laboratorio FROM proc_lote_item WHERE UPPER(cum) = ? AND laboratorio IS NOT NULL AND laboratorio <> '' ORDER BY id DESC LIMIT 1");
+        $st->execute([mb_strtoupper($cum)]);
+        $nombre = (string) ($st->fetchColumn() ?: '');
+    }
+    return $nombre !== '' && ($l = laboratorio_activo_por_nombre($pdo, $nombre)) ? (string) $l['codigo'] : null;
+}
+
 function _sol_mismos(?string $json, array $datos): bool {
     $a = json_decode((string) $json, true) ?: [];
     $n = fn($x) => is_array($x) ? json_encode($x) : mb_strtoupper(trim((string) $x));
@@ -456,7 +471,10 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
     $labClave = []; // laboratorios activos por clave (sin puntos ni espacios): el repetido inactivado se resuelve al que quedó
     foreach ($pdo->query('SELECT nombre, codigo, activo, aprobacion FROM cat_laboratorio') as $l) {
         if ($l['aprobacion'] === 'RECHAZADO') continue;
-        $laboratorio[_u($l['nombre'])] = $l;
+        // inactivado al dejar uno solo de unos repetidos (2026-12-18): con su nombre se usa el que quedó
+        $nomL = $l['nombre'];
+        if (!(int) $l['activo'] && ($r = laboratorio_reemplazo($pdo, $l['codigo']))) $l = ['nombre' => $r['nombre'], 'codigo' => $r['codigo'], 'activo' => 1, 'aprobacion' => null];
+        $laboratorio[_u($nomL)] = $l;
         if ((int) $l['activo']) $labClave[laboratorio_clave($l['nombre'])] = $l;
     }
     $subplan = [];
@@ -572,7 +590,7 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
         // clasificación técnica (riesgo DM / gestión Bodega o SAF) rechazada por el químico farmacéutico (2026-12-11); mientras está pendiente: A09
         if ($m && ($m['clasif_aprobacion'] ?? null) === 'RECHAZADO') {
             $add('E03', 'ERROR', 'CLASIFICACION TECNICA (COD GEN)', trim(($m['riesgo_dm'] ?? '') . ' · ' . ($m['gestion_bodega'] ?? ''), ' ·'), 'Aprobada por el químico farmacéutico',
-                'Rechazada por el químico farmacéutico: ' . ($rechazo('CLASIF_TECNICA', $e) ?? 'sin motivo') . '. Corrija el tipo de riesgo DM o la gestión Bodega / SAF en el catálogo COD GEN');
+                'Rechazada por el químico farmacéutico: ' . ($rechazo('CLASIF_TECNICA', $e) ?? 'sin motivo') . '. Corrija el tipo de riesgo DM, la gestión Bodega / SAF o la cantidad tope en el catálogo COD GEN');
         }
         // E04 laboratorio / E05 presentación (se diligencian y aprueba el Administrador, como la molécula)
         if ($i['laboratorio'] !== null && !$l) {
@@ -702,7 +720,9 @@ function sol_validar(PDO $pdo, int $loteId, int $usuarioId): array {
                     'precio_venta' => $pl['precio_venta'], 'calculo' => array_intersect_key($pl, array_flip(['origen', 'regla', 'precio_compra', 'porcentaje'])),
                     'referencia' => ['precio_contrato' => $k === 'CAPITA' ? null : (($ctrRef[$i['tipo_medicamento'] === 'MEDICAMENTOS' ? '714' : '799'] ?? reset($ctrRef) ?: null)['valor'] ?? null),
                         'tarifa_capita' => $k === 'CAPITA' ? ($sug['tarifa_capita'] ?? null) : null, 'precio_regulado' => $sug['regulado'] ?? null],
-                    '_fuera_contrato' => $fuera]; // con «_» no cuenta como cambio de datos (_sol_mismos)
+                    '_fuera_contrato' => $fuera, // con «_» no cuenta como cambio de datos (_sol_mismos)
+                    // laboratorio de la creación: su código va a la columna CODIGO LABORATORIO de la Maestra Tarifaria (2026-12-18)
+                    '_laboratorio' => $i['laboratorio'], '_laboratorio_codigo' => $l['codigo'] ?? null];
                 $rx = $rechazo('INCLUIR_NT', "$c|$k");
                 $ult = _sol_ultima($pdo, 'INCLUIR_NT', "$c|$k");
                 // reglas de precio (pedido del usuario, 2026-11-26): el precio de la calculadora con IVA no supera el precio del contrato
@@ -922,7 +942,7 @@ function _sol_incluir_aprobadas(PDO $pdo, int $usuarioId): void {
         // si no se puede incluir (p.ej. el COD AUF dejó de existir), se intenta en la próxima validación; el producto sigue con su E11 / E12
         if (!$ex->fetchColumn()) try {
             nt_guardar($pdo, ['id' => 0, 'cod_auf' => $d['cod_auf'], 'cum_facturar' => $d['cum_facturar'], 'cum' => $d['cum'] ?? $d['cum_facturar'],
-                'cod_mutual' => $d['cod_mutual'] ?? '', 'iva' => $d['iva'] ?? 0,
+                'cod_mutual' => $d['cod_mutual'] ?? '', 'iva' => $d['iva'] ?? 0, 'laboratorio_codigo' => _sol_laboratorio_codigo($pdo, $d),
                 'lineas' => [['contrato' => $d['contrato'], 'precio_venta' => $d['precio_venta'], 'calculo' => $d['calculo'] ?? null]]], $usuarioId);
         } catch (ErrorApi $e) { continue; }
         $d['_incluida_en'] = ahora();
@@ -966,7 +986,16 @@ function sol_resolver(PDO $pdo, int $aprobacionId, bool $aprobar, array $ajustes
             // (2026-12-11) el químico farmacéutico aprueba o rechaza el tipo de riesgo DM y la gestión Bodega / SAF del COD GEN (ya quedaron en el catálogo)
             $m = $fila('SELECT * FROM cat_molecula WHERE UPPER(cod_gen_audifarma) = ?', [$cod]);
             if (!$m) throw new ErrorApi('El COD GEN ya no existe.', 404);
-            $pdo->prepare('UPDATE cat_molecula SET clasif_aprobacion = ? WHERE id = ?')->execute([$aprobar ? null : 'RECHAZADO', $m['id']]);
+            if ($aprobar) { $pdo->prepare('UPDATE cat_molecula SET clasif_aprobacion = NULL WHERE id = ?')->execute([$m['id']]); break; }
+            // (2026-12-18) rechazo CON corrección: el químico escribe el valor que debe ir; queda en el COD GEN ya aprobado y la creación
+            // sigue con su corrección (sin devolverla al usuario de creación ni reprocesar)
+            $corr = clasif_correccion($m, $ajustes);
+            $pdo->prepare('UPDATE cat_molecula SET riesgo_dm = ?, gestion_bodega = ?, cantidad_tope = ?, clasif_aprobacion = NULL, actualizado_en = ? WHERE id = ?')
+                ->execute([$corr['riesgo_dm'] ?: null, $corr['gestion_bodega'] ?: null, $corr['cantidad_tope'], ahora(), $m['id']]);
+            $datos['_registrado'] = ['riesgo_dm' => $m['riesgo_dm'], 'gestion_bodega' => $m['gestion_bodega'], 'cantidad_tope' => $m['cantidad_tope']];
+            $datos['correccion'] = $corr;
+            auditar($usuarioId, 'CLASIF_CORREGIR', 'cat_molecula', $m['id'], $datos['_registrado'], $corr + ['cod_gen_audifarma' => $m['cod_gen_audifarma'], 'motivo' => $motivo]);
+            $resultado = ['corregida' => $corr];
             break;
         case 'LABORATORIO':
             $l = $fila('SELECT * FROM cat_laboratorio WHERE UPPER(TRIM(nombre)) = ?', [_u($datos['nombre'] ?? '')]);
@@ -994,7 +1023,7 @@ function sol_resolver(PDO $pdo, int $aprobacionId, bool $aprobar, array $ajustes
                     break;
                 }
                 $resultado = nt_guardar($pdo, ['id' => 0, 'cod_auf' => $datos['cod_auf'], 'cum_facturar' => $datos['cum_facturar'], 'cum' => $datos['cum'] ?? $datos['cum_facturar'],
-                    'cod_mutual' => $datos['cod_mutual'] ?? '', 'iva' => $datos['iva'] ?? 0,
+                    'cod_mutual' => $datos['cod_mutual'] ?? '', 'iva' => $datos['iva'] ?? 0, 'laboratorio_codigo' => _sol_laboratorio_codigo($pdo, $datos),
                     'lineas' => [['contrato' => $datos['contrato'], 'precio_venta' => $datos['precio_venta'], 'calculo' => $datos['calculo'] ?? null]]], $usuarioId);
             }
             break;
@@ -1012,6 +1041,24 @@ function sol_resolver(PDO $pdo, int $aprobacionId, bool $aprobar, array $ajustes
     if (!$revalidar) return ['aprobada' => $aprobar, 'resultado' => $resultado, 'lotes' => $afectados]; // en bloque: se revalida al final
     foreach ($afectados as $l) sol_validar($pdo, $l, $usuarioId); // también al rechazar: el producto muestra el motivo
     return ['aprobada' => $aprobar, 'resultado' => $resultado];
+}
+
+/**
+ * Revierte un rechazo y aprueba (pedido del usuario, 2026-12-18): p.ej. un COD GEN rechazado «por duplicado» que el Administrador revisa
+ * y está correcto. La última aprobación de ese tipo y clave debe estar RECHAZADA; vuelve a PENDIENTE y se aprueba con el mismo
+ * camino de siempre (sol_resolver: activa el COD GEN, quita el rechazo y revalida las solicitudes). El rechazo anterior queda en auditoría.
+ */
+function sol_revertir_rechazo(PDO $pdo, string $tipo, string $clave, string $motivo, int $usuarioId): array {
+    if (!in_array($tipo, ['MOLECULA', 'LABORATORIO', 'PRESENTACION'], true)) throw new ErrorApi('Solo se revierte el rechazo de un COD GEN, laboratorio o presentación.', 422);
+    $motivo = trim($motivo);
+    if ($motivo === '') throw new ErrorApi('Escriba por qué se revierte el rechazo (queda en auditoría).', 422);
+    $a = _sol_ultima($pdo, $tipo, _u($clave));
+    if (!$a || $a['estado'] !== 'RECHAZADA') throw new ErrorApi('No hay un rechazo vigente para revertir.', 409);
+    $pdo->prepare("UPDATE proc_aprobacion SET estado = 'PENDIENTE' WHERE id = ?")->execute([$a['id']]);
+    auditar($usuarioId, 'APROBACION_REVERTIR', 'proc_aprobacion', (int) $a['id'],
+        ['estado' => 'RECHAZADA', 'motivo' => $a['motivo'], 'resuelto_por' => $a['resuelto_por'], 'resuelto_en' => $a['resuelto_en']],
+        ['estado' => 'APROBADA', 'motivo' => $motivo, 'tipo' => $tipo, 'clave' => $a['clave']]);
+    return sol_resolver($pdo, (int) $a['id'], true, [], mb_substr('Rechazo revertido: ' . $motivo, 0, 500), $usuarioId);
 }
 
 /**
@@ -1041,8 +1088,8 @@ function sol_resolver_bloque(PDO $pdo, array $ids, bool $aprobar, string $motivo
  * Plantilla de aprobación masiva de la clasificación técnica (pedido del usuario, 2026-12-11: con miles de COD GEN cargados por planilla no se
  * aprueba uno por uno). Una fila por aprobación pendiente; el químico farmacéutico diligencia DECISION (APROBAR / RECHAZAR) y el motivo.
  */
-const CLASIF_EXCEL_ENC = ['ID APROBACION', 'COD GEN', 'DESCRIPCION', 'TIPO 714/799', 'TIPOS DE RIESGOS DM', 'GESTION BODEGA O SAF', 'RIESGO DM ANTES', 'GESTION ANTES',
-    'SOLICITADO POR', 'FECHA SOLICITUD', 'DECISION', 'MOTIVO RECHAZO'];
+const CLASIF_EXCEL_ENC = ['ID APROBACION', 'COD GEN', 'DESCRIPCION', 'TIPO 714/799', 'TIPOS DE RIESGOS DM', 'GESTION BODEGA O SAF', 'CANTIDAD TOPE', 'RIESGO DM ANTES', 'GESTION ANTES',
+    'CANTIDAD TOPE ANTES', 'SOLICITADO POR', 'FECHA SOLICITUD', 'DECISION', 'MOTIVO RECHAZO', 'RIESGO DM CORRECTO', 'GESTION CORRECTA', 'CANTIDAD TOPE CORRECTA'];
 
 function clasif_plantilla(PDO $pdo, string $destino): string {
     require_once __DIR__ . '/xlsx_writer.php';
@@ -1052,12 +1099,14 @@ function clasif_plantilla(PDO $pdo, string $destino): string {
         foreach ($st as $a) {
             $d = json_decode((string) $a['datos'], true) ?: [];
             yield [(string) $a['id'], (string) $a['clave'], $d['descripcion_general'] ?? null, $d['tipo_producto'] ?? null, $d['riesgo_dm'] ?? null, $d['gestion_bodega'] ?? null,
-                $d['_antes']['riesgo_dm'] ?? null, $d['_antes']['gestion_bodega'] ?? null, $a['nombre'], substr((string) $a['solicitado_en'], 0, 16), null, null];
+                $d['cantidad_tope'] ?? null, $d['_antes']['riesgo_dm'] ?? null, $d['_antes']['gestion_bodega'] ?? null, $d['_antes']['cantidad_tope'] ?? null,
+                $a['nombre'], substr((string) $a['solicitado_en'], 0, 16), null, null, null, null, null];
         }
     })();
-    $instr = [['Aprobación masiva de la clasificación técnica del COD GEN (tipo de riesgo DM y gestión Bodega o SAF).'],
+    $instr = [['Aprobación masiva de la clasificación técnica del COD GEN (tipo de riesgo DM, gestión Bodega o SAF y cantidad tope).'],
         ['1. En la hoja APROBACIONES, columna DECISION: escriba APROBAR o RECHAZAR. Deje vacía la fila que no quiera resolver todavía.'],
-        ['2. Si rechaza, escriba el MOTIVO RECHAZO (obligatorio): quien registró la clasificación lo ve para corregirla.'],
+        ['2. Si rechaza, escriba el MOTIVO RECHAZO y el valor que debe ir en RIESGO DM CORRECTO, GESTION CORRECTA y/o CANTIDAD TOPE CORRECTA (solo números).'],
+        ['   La corrección queda en el COD GEN ya aprobada y la creación sigue con ella (no se devuelve al usuario de creación). La columna vacía queda como está.'],
         ['3. No cambie las demás columnas. Si una clasificación cambió después de descargar la plantilla, esa fila sale con error: descargue otra.'],
         ['4. Cárguela en Aprobaciones → «Cargar plantilla»: primero se muestra la vista previa y luego se aplica todo junto.']];
     XlsxWriter::guardar($destino, [['nombre' => 'APROBACIONES', 'encabezados' => CLASIF_EXCEL_ENC, 'filas' => $filas],
@@ -1077,7 +1126,10 @@ function clasif_procesar_excel(PDO $pdo, string $ruta, string $nombre, int $usua
         $v = fn($k) => trim((string) ($celdas[$mapa[$k] ?? ''] ?? ''));
         if ($v('ID APROBACION') === '' && $v('DECISION') === '') continue;
         $filas[$num] = ['id' => $v('ID APROBACION'), 'cod' => mb_strtoupper($v('COD GEN')), 'decision' => $enc($v('DECISION')), 'motivo' => $v('MOTIVO RECHAZO'),
-            'riesgo' => mb_strtoupper($v('TIPOS DE RIESGOS DM')), 'gestion' => mb_strtoupper($v('GESTION BODEGA O SAF'))];
+            'riesgo' => mb_strtoupper($v('TIPOS DE RIESGOS DM')), 'gestion' => mb_strtoupper($v('GESTION BODEGA O SAF')),
+            'tope' => isset($mapa['CANTIDAD TOPE']) ? preg_replace('/\.0+$/', '', $v('CANTIDAD TOPE')) : null, // null = plantilla anterior, sin la columna
+            // corrección del químico al rechazar (2026-12-18): solo las columnas diligenciadas
+            'correccion' => array_filter(['riesgo_dm' => $v('RIESGO DM CORRECTO'), 'gestion_bodega' => $v('GESTION CORRECTA'), 'cantidad_tope' => $v('CANTIDAD TOPE CORRECTA')], fn($x) => $x !== '')];
     }
     if ($mapa === null || !isset($mapa['ID APROBACION'], $mapa['DECISION'])) throw new ErrorApi('Use la plantilla de aprobación descargada (faltan las columnas ID APROBACION o DECISION).', 422);
     $st = $pdo->prepare('SELECT * FROM proc_aprobacion WHERE id = ?');
@@ -1096,11 +1148,20 @@ function clasif_procesar_excel(PDO $pdo, string $ruta, string $nombre, int $usua
         if (_u($a['clave']) !== $f['cod']) { $err($num, $f['cod'], "El ID $id corresponde al COD GEN {$a['clave']}, no a {$f['cod']}"); continue; }
         if ($a['estado'] !== 'PENDIENTE') { $err($num, $f['cod'], 'Ya fue ' . ($a['estado'] === 'APROBADA' ? 'aprobada' : 'rechazada') . ': quítela o descargue otra plantilla'); continue; }
         $d = json_decode((string) $a['datos'], true) ?: [];
-        if ($f['riesgo'] !== mb_strtoupper((string) ($d['riesgo_dm'] ?? '')) || $f['gestion'] !== mb_strtoupper((string) ($d['gestion_bodega'] ?? ''))) {
-            $err($num, $f['cod'], 'La clasificación cambió después de descargar la plantilla (ahora: riesgo DM ' . ($d['riesgo_dm'] ?? '—') . ' · gestión ' . ($d['gestion_bodega'] ?? '—') . '): descargue otra'); continue;
+        if ($f['riesgo'] !== mb_strtoupper((string) ($d['riesgo_dm'] ?? '')) || $f['gestion'] !== mb_strtoupper((string) ($d['gestion_bodega'] ?? ''))
+            || ($f['tope'] !== null && $f['tope'] !== (string) ($d['cantidad_tope'] ?? ''))) {
+            $err($num, $f['cod'], 'La clasificación cambió después de descargar la plantilla (ahora: riesgo DM ' . ($d['riesgo_dm'] ?? '—') . ' · gestión ' . ($d['gestion_bodega'] ?? '—')
+                . ' · cantidad tope ' . ($d['cantidad_tope'] ?? '—') . '): descargue otra'); continue;
         }
         if ($dec === 'R' && $f['motivo'] === '') { $err($num, $f['cod'], 'Para rechazar escriba el MOTIVO RECHAZO'); continue; }
-        if ($dec === 'A') $aprobar[] = $id; else $rechazar[] = ['id' => $id, 'motivo' => $f['motivo']];
+        if ($dec === 'R') {
+            if (!isset($mapa['RIESGO DM CORRECTO'])) { $err($num, $f['cod'], 'Para rechazar use la plantilla nueva: trae las columnas del valor correcto'); continue; }
+            if (!$f['correccion']) { $err($num, $f['cod'], 'Para rechazar escriba el valor que debe ir (RIESGO DM CORRECTO, GESTION CORRECTA o CANTIDAD TOPE CORRECTA)'); continue; }
+            $stM = $pdo->prepare('SELECT * FROM cat_molecula WHERE UPPER(cod_gen_audifarma) = ?'); $stM->execute([_u($a['clave'])]);
+            try { clasif_correccion($stM->fetch() ?: throw new ErrorApi('El COD GEN ya no existe.', 404), $f['correccion']); }
+            catch (ErrorApi $x) { $err($num, $f['cod'], $x->getMessage()); continue; }
+        }
+        if ($dec === 'A') $aprobar[] = $id; else $rechazar[] = ['id' => $id, 'motivo' => $f['motivo'], 'correccion' => $f['correccion']];
     }
     $resultado = ['archivo' => $nombre, 'resumen' => ['filas' => count($filas), 'aprobar' => count($aprobar), 'rechazar' => count($rechazar), 'sin_decision' => $sinDecision, 'errores' => count($errores)],
         'errores' => $errores, 'aplicado' => false];
@@ -1109,7 +1170,7 @@ function clasif_procesar_excel(PDO $pdo, string $ruta, string $nombre, int $usua
     if (!$aprobar && !$rechazar) throw new ErrorApi('No hay decisiones para aplicar (DECISION vacía en todas las filas).', 422);
     $lotes = [];
     foreach ($aprobar as $id) foreach (sol_resolver($pdo, $id, true, [], '', $usuarioId, false)['lotes'] as $l) $lotes[$l] = true;
-    foreach ($rechazar as $r) foreach (sol_resolver($pdo, $r['id'], false, [], $r['motivo'], $usuarioId, false)['lotes'] as $l) $lotes[$l] = true;
+    foreach ($rechazar as $r) foreach (sol_resolver($pdo, $r['id'], false, $r['correccion'], $r['motivo'], $usuarioId, false)['lotes'] as $l) $lotes[$l] = true;
     foreach (array_keys($lotes) as $l) sol_validar($pdo, $l, $usuarioId);
     auditar($usuarioId, 'CLASIF_EXCEL_CARGUE', 'proc_aprobacion', null, null, ['archivo' => $nombre, 'hash' => hash_file('sha256', $ruta), 'aprobadas' => count($aprobar), 'rechazadas' => count($rechazar)]);
     $resultado['aplicado'] = true;
@@ -1132,6 +1193,8 @@ function sol_listas(PDO $pdo): array {
         'estado_invima' => $lista('ESTADO_INVIMA'),
         'envase' => $lista('ENVASE'),
         'laboratorios' => $pdo->query('SELECT nombre FROM cat_laboratorio WHERE activo = 1 ORDER BY nombre')->fetchAll(PDO::FETCH_COLUMN),
+        // nombre => código: el formulario de creación muestra el código del laboratorio elegido (2026-12-18)
+        'laboratorios_codigo' => $pdo->query('SELECT nombre, codigo FROM cat_laboratorio WHERE activo = 1 ORDER BY nombre')->fetchAll(PDO::FETCH_KEY_PAIR),
         'presentaciones' => $pdo->query('SELECT presentacion_agrupada FROM cat_presentacion WHERE activo = 1')->fetchAll(PDO::FETCH_COLUMN),
         'rips' => $rips,
         'molecula' => molecula_sugerencias($pdo),

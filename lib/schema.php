@@ -81,6 +81,14 @@ function esquema_tablas(): array {
             codigo VARCHAR(20) NOT NULL UNIQUE,
             activo TINYINT NOT NULL DEFAULT 1,
             actualizado_en DATETIME NOT NULL",
+        // Código de laboratorio de un PLU ya creado que no está en el catálogo (se eliminó por repetido) => laboratorio ACTIVO que
+        // le corresponde (pedido del usuario, 2026-12-18). El PLU no se modifica: solo cambia lo que muestra la Maestra Tarifaria.
+        'cat_laboratorio_plu' => "
+            id {PK},
+            codigo_plu VARCHAR(12) NOT NULL UNIQUE,
+            laboratorio_id INT NOT NULL,
+            actualizado_por INT NULL,
+            actualizado_en DATETIME NOT NULL",
         'cat_presentacion' => "
             id {PK},
             presentacion_agrupada VARCHAR(100) NOT NULL UNIQUE,
@@ -790,6 +798,8 @@ function esquema_columnas_nuevas(): array {
         ['nt_item',                 'ffm_rips_mt',          'VARCHAR(40) NULL'],
         ['nt_item',                 'umm_rips_mt',          'VARCHAR(40) NULL'],
         ['nt_item',                 'upr_rips_mt',          'VARCHAR(40) NULL'],
+        // código del laboratorio de la línea que nace de una creación (2026-12-18); con PLU de SIESA manda el PLU (COD_PRES_LAB)
+        ['nt_item',                 'laboratorio_codigo',   'VARCHAR(12) NULL'],
         // NT: subplán leído del Excel (CONTRATO EVENTO + subplán SAS = línea EVENTO SAS), 2026-10-14
         ['ref_nt_item',             'subplan_archivo',         'VARCHAR(60) NULL'],
         ['ref_nt_item',             'plu_archivo',             'VARCHAR(60) NULL'], // un PLU por fila en el Excel (2026-10-19)

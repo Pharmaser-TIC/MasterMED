@@ -124,7 +124,8 @@ function cre_armar(PDO $pdo, array $items): array {
     $laboratorio = [];
     $labClave = [];
     foreach ($pdo->query('SELECT nombre, codigo, activo FROM cat_laboratorio') as $x) {
-        $laboratorio[_u($x['nombre'])] = $x['codigo'];
+        // inactivado al dejar uno solo de unos repetidos (2026-12-18): el producto se crea con el código del que quedó
+        $laboratorio[_u($x['nombre'])] = !(int) $x['activo'] && ($r = laboratorio_reemplazo($pdo, $x['codigo'])) ? $r['codigo'] : $x['codigo'];
         if ((int) $x['activo']) $labClave[laboratorio_clave($x['nombre'])] = $x['codigo'];
     }
     $grupo = $pdo->query('SELECT etiqueta_iva, codigo FROM cat_grupo_impositivo')->fetchAll(PDO::FETCH_KEY_PAIR);

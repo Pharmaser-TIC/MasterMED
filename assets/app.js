@@ -159,7 +159,7 @@ function dialogo({ titulo, texto, campos = [], aceptar = 'Guardar', cerrable = t
       control = h('input', { value: c.valor ?? '', readonly: true, disabled: true });
     } else {
       control = h('input', { name: c.nombre, type: c.tipo || 'text', value: c.valor ?? '', required: c.requerido,
-        placeholder: c.placeholder, autocomplete: c.tipo === 'password' ? 'new-password' : 'off' });
+        placeholder: c.placeholder, autocomplete: c.tipo === 'password' ? 'new-password' : 'off', min: c.min, max: c.max, step: c.step, inputmode: c.inputmode });
       if (c.sugerencias) control = autocompletar(control, c.sugerencias); // lista blanca alineada al campo
     }
     form.append(h('label', {}, c.etiqueta, control, c.ayuda ? h('span', { class: 'nota' }, c.ayuda) : null));
@@ -281,7 +281,8 @@ function filtroExcel({ titulo, obtener, etiquetas = {}, alAplicar }) {
         h('button', { type: 'button', class: 'btn sec chico', onclick: () => { seleccion = null; pintar(); cerrarFiltroAbierto(); alAplicar(null); } }, 'Borrar filtro'),
         h('button', { type: 'button', class: 'btn sec chico', onclick: cerrarFiltroAbierto }, 'Cancelar'),
         h('button', { type: 'button', class: 'btn primario chico derecha', onclick: aplicar }, 'Aceptar')));
-    document.body.append(pop);
+    // dentro de una ventana abierta (dialog modal) se agrega a la ventana: en el body queda detrás y no se puede usar (2026-12-18)
+    (boton.closest('dialog[open]') || document.body).append(pop);
     filtroAbierto = pop;
     const r = boton.getBoundingClientRect();
     pop.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - pop.offsetWidth - 8))}px`;
@@ -493,6 +494,7 @@ const ICONOS_UI = {
   archivo: '<path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>',
   editar: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M14 6l4 4"/>',
   quitar: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+  edificio: '<rect x="4" y="3" width="16" height="18" rx="1"/><path d="M8 7h2M14 7h2M8 11h2M14 11h2M8 15h2M14 15h2M10 21v-3h4v3"/>',
 };
 const svgIcono = (nombre, clase = 'ico') => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('class', clase); s.setAttribute('aria-hidden', 'true'); s.innerHTML = ICONOS_UI[nombre] || ''; return s; };
 const icono = (id, clase = 'ico') => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('class', clase); s.setAttribute('aria-hidden', 'true'); s.innerHTML = ICONOS[id] || ''; return s; };
@@ -908,7 +910,7 @@ async function pBases(c) {
 const SOL_ESTADOS = { VALIDADO: 'ok', 'CON ALERTA': 'alerta', ERROR: 'error', 'SIN VALIDAR': 'gris' };
 const SOL_TIPOS_APROBACION = { MOLECULA: 'Crear COD GEN (molécula)', LABORATORIO: 'Crear laboratorio', PRESENTACION: 'Crear presentación',
   ASIGNAR_POS: 'Asignar POS / NO POS (COD GEN en ASIGNAR)', INCLUIR_NT: 'Incluir en la Maestra Tarifaria',
-  CLASIF_TECNICA: 'Clasificación técnica (riesgo DM / gestión Bodega o SAF)' };
+  CLASIF_TECNICA: 'Clasificación técnica (riesgo DM / gestión Bodega o SAF / cantidad tope)' };
 
 /**
  * Crear productos: solicitudes (grupos de productos que se capturan y validan juntos; el lote de SIESA es PH001
@@ -1412,6 +1414,10 @@ function productoSolicitud(loteId, p, listas, alGuardar) {
   const notaSubplanes = h('span', { class: 'nota' });
   const campoSubplanes = h('label', {}, 'SUBPLANES', subplanes, notaSubplanes);
   const infoLab = h('div', { class: 'nota' });
+  // código del laboratorio (2026-12-18): se llena solo al elegir el laboratorio; es el último número del PLU y va a la Maestra Tarifaria
+  const codLab = h('input', { readonly: true, class: 'solo-lectura', tabindex: -1, placeholder: 'Se llena con el laboratorio' });
+  const notaCodLab = h('span', { class: 'nota' });
+  const campoCodLab = h('label', {}, 'CÓDIGO LABORATORIO', codLab, notaCodLab);
   const err = h('p', { class: 'error', role: 'alert' });
   let auto = null;
 
@@ -1435,6 +1441,9 @@ function productoSolicitud(loteId, p, listas, alGuardar) {
     const lab = f.laboratorio.el.value.trim();
     const igual = lab ? labPorClave.get(claveLab(lab)) : null;
     infoLab.hidden = !lab || igual === lab.toUpperCase() || igual === lab;
+    const cod = igual ? (listas.laboratorios_codigo || {})[igual] : null;
+    codLab.value = cod ?? '';
+    notaCodLab.textContent = cod ? 'Del catálogo Laboratorios' : lab ? 'Laboratorio nuevo: el código se asigna cuando el Administrador lo apruebe' : '';
     infoLab.replaceChildren(svgIcono('pendiente'), h('span', {}, igual ? h('span', {}, 'Se usará el laboratorio del catálogo: ', h('strong', {}, igual)) : h('span', {}, h('strong', {}, 'Laboratorio nuevo: '), 'se crea al validar y el Administrador lo aprueba.')));
     const pres = f.presentacion_1.el.value && f.unidad_presentacion.el.value ? `${f.presentacion_1.el.value} X ${Number(f.unidad_presentacion.el.value)}`.toUpperCase() : '';
     secPresentacion.hidden = !pres || listas.presentaciones.map((x) => x.toUpperCase()).includes(pres);
@@ -1506,7 +1515,7 @@ function productoSolicitud(loteId, p, listas, alGuardar) {
     secMolecula, secAsignar, secClasif,
     seccion(2, 'INVIMA y códigos', f.registro_sanitario.label, f.estado_invima.label, f.fecha_reg_invima.label, f.codigo_cum_auxiliar.label, f.codigo_ium.label, f.codigo_atc.label,
       h('div', { class: 'ancho-doble' }, f.nombre_comercial.label), h('p', { class: 'nota ancho-total' }, 'Se llenan solos desde INVIMA y la Maestra Mutual por el CUM; puede corregirlos.')),
-    seccion(3, 'Laboratorio y presentación', h('div', { class: 'ancho-doble' }, f.laboratorio.label, infoLab), f.presentacion_1.label, f.unidad_presentacion.label),
+    seccion(3, 'Laboratorio y presentación', h('div', { class: 'ancho-doble' }, f.laboratorio.label, infoLab), campoCodLab, f.presentacion_1.label, f.unidad_presentacion.label),
     secPresentacion,
     seccion(4, 'Información RIPS', f.forma_farmaceutica_rips.label, f.concentracion_rips.label, f.unidad_medida_rips.label,
       h('div', { class: 'info-azul ancho-total' }, svgIcono('pendiente'), h('span', {}, 'El subplán, la categoría PBS, el precio y el código de producto se calculan al validar.'))),
@@ -1711,17 +1720,41 @@ async function panelAprobaciones(alCambiar, tipoInicial = null) {
     const que = a.tipo === 'INCLUIR_NT' && d._fuera_contrato
       ? `el precio de venta ${pesos(d.precio_venta)} (sin IVA) de la línea ${lineaNT(d.contrato)} del CUM ${d.cum_facturar}. Aún no está en el contrato (${d._fuera_contrato}): entra a la Maestra Tarifaria cuando el contrato lo incluya`
       : a.tipo === 'INCLUIR_NT' ? `la línea ${lineaNT(d.contrato)} del CUM ${d.cum_facturar} en la Maestra Tarifaria con precio de venta ${pesos(d.precio_venta)} (sin IVA)`
-      : a.tipo === 'CLASIF_TECNICA' ? `la clasificación técnica del COD GEN ${a.clave}: riesgo DM ${d.riesgo_dm || '—'} · gestión ${d.gestion_bodega || '—'}`
+      : a.tipo === 'CLASIF_TECNICA' ? `la clasificación técnica del COD GEN ${a.clave}: riesgo DM ${d.riesgo_dm || '—'} · gestión ${d.gestion_bodega || '—'} · cantidad tope ${d.cantidad_tope || '—'}`
       : `${SOL_TIPOS_APROBACION[a.tipo] || a.tipo}: ${a.clave}`;
     if (!await confirmar('Aprobar', `Se aprueba ${que}, tal como lo registró ${a.solicitado_por_nombre || 'el usuario de creación'}.`, 'Aprobar')) { volver(); return; }
     try { await resolver(a, true); } catch (e) { toast(e.message, true); }
     volver();
   };
-  const rechazar = (a) => dialogo({
+  // (2026-12-18) clasificación técnica: el químico rechaza escribiendo el valor que debe ir; queda en el COD GEN y la creación sigue con
+  // su corrección (no se devuelve al usuario de creación). Cantidad tope: solo números.
+  const rechazarClasif = (a) => {
+    const d = a.datos || {}; const l = r.listas_clasif || {};
+    const opc = (lista, v) => [['', '(vacío)'], ...(lista || []).map((x) => [x, x]), ...(v && !(lista || []).includes(v) ? [[v, v]] : [])];
+    dialogo({
+      titulo: `Corregir la clasificación técnica del COD GEN ${a.clave}`,
+      texto: `Registrado: riesgo DM ${d.riesgo_dm || '—'} · gestión ${d.gestion_bodega || '—'} · cantidad tope ${d.cantidad_tope || '—'}. `
+        + 'Escriba el valor que debe ir: queda en el COD GEN ya aprobado y la creación sigue con su corrección, sin devolverla al usuario de creación.',
+      campos: [
+        { nombre: 'riesgo_dm', etiqueta: 'Tipos de riesgos DM (correcto)', tipo: 'select', opciones: opc(l.riesgo_dm, d.riesgo_dm), valor: d.riesgo_dm || '' },
+        { nombre: 'gestion_bodega', etiqueta: 'Gestión Bodega o SAF (correcta)', tipo: 'select', opciones: opc(l.gestion_bodega, d.gestion_bodega), valor: d.gestion_bodega || '' },
+        { nombre: 'cantidad_tope', etiqueta: 'Cantidad tope (correcta)', tipo: 'number', min: '0', max: '999999', step: '1', inputmode: 'numeric', valor: d.cantidad_tope || '',
+          ayuda: 'Solo números enteros. Vacío = sin cantidad tope.' },
+        { nombre: 'motivo', etiqueta: 'Motivo de la corrección', requerido: true }],
+      aceptar: 'Rechazar y corregir',
+      alEnviar: async (v) => {
+        if (v.cantidad_tope !== '' && !/^\d{1,6}$/.test(v.cantidad_tope)) throw new Error('La cantidad tope es solo numérica (número entero).');
+        await api('sol_resolver', { metodo: 'POST', datos: { id: a.id, aprobar: false, motivo: v.motivo,
+          ajustes: { riesgo_dm: v.riesgo_dm, gestion_bodega: v.gestion_bodega, cantidad_tope: v.cantidad_tope } } });
+        toast('Corregido: la clasificación quedó en el COD GEN y la creación sigue con su corrección.'); alCambiar(); volver();
+      },
+    });
+  };
+  const rechazar = (a) => (a.tipo === 'CLASIF_TECNICA' ? rechazarClasif(a) : dialogo({
     titulo: 'Rechazar', texto: 'El usuario de creación ve el motivo, corrige y vuelve a enviar. Lo que se creó queda inactivo mientras tanto.',
     campos: [{ nombre: 'motivo', etiqueta: 'Motivo del rechazo', requerido: true }], aceptar: 'Rechazar',
     alEnviar: async (v) => { await resolver(a, false, v.motivo); volver(); },
-  });
+  }));
   // Una tarjeta por solicitud (fase 10): qué se pide, para qué producto, los datos con su nombre y las acciones.
   const ETQ_DATO = { cum_facturar: 'CUM a facturar', cod_auf: 'COD AUF', cod_gen_audifarma: 'COD GEN', contrato: 'Línea', descripcion: 'Descripción',
     descripcion_general: 'Descripción genérica', cum: 'CUM', cod_mutual: 'ID MUTUAL', nombre: 'Laboratorio', envase: 'Envase', cantidad: 'Cantidad',
@@ -1729,7 +1762,7 @@ async function panelAprobaciones(alCambiar, tipoInicial = null) {
     principio_activo: 'Principio activo', forma_farmaceutica: 'Forma farmacéutica', grupo_farmacologico: 'Grupo farmacológico', via_administracion: 'Vía', cadena_frio: 'Cadena de frío',
     clasificacion_entrega: 'Clasificación de entrega', tipo_producto: 'Tipo 714 / 799', riesgo_dm: 'Tipos de riesgos DM', gestion_bodega: 'Gestión Bodega o SAF', cantidad_tope: 'Cantidad tope' };
   const AYUDA = { INCLUIR_NT: 'Revise el ID MUTUAL y el precio que propuso el usuario de creación: al aprobar se crea la línea en la Maestra Tarifaria con esos datos.',
-    CLASIF_TECNICA: 'Revise el tipo de riesgo DM y la gestión Bodega / SAF: ya quedaron en el catálogo COD GEN; los productos que lo usan esperan esta aprobación para crearse.' };
+    CLASIF_TECNICA: 'Revise el tipo de riesgo DM, la gestión Bodega / SAF y la cantidad tope: ya quedaron en el catálogo COD GEN; los productos que lo usan esperan esta aprobación. Si algo no es correcto, «Rechazar» le pide el valor que debe ir y lo deja corregido.' };
   // datos de la tarjeta: precio, IVA, cómo se calculó y los precios de referencia
   const datosTarjeta = (d) => Object.entries(d).filter(([k, v]) => !k.startsWith('_') && v !== null && v !== '').flatMap(([k, v]) => {
     const dato = (t, x) => h('div', { class: 'dato' }, h('span', {}, t), h('strong', {}, x));
@@ -1748,8 +1781,8 @@ async function panelAprobaciones(alCambiar, tipoInicial = null) {
       h('span', { class: 'espacio' }),
       h('span', { class: 'nota' }, `${a.solicitado_por_nombre ?? ''} · ${(a.solicitado_en || '').slice(0, 16)}`)),
     h('div', { class: 'datos-rejilla' }, ...datosTarjeta(a.datos || {})),
-    a.tipo === 'CLASIF_TECNICA' && a.datos?._antes && (a.datos._antes.riesgo_dm || a.datos._antes.gestion_bodega) ? h('p', { class: 'nota' },
-      `Antes: riesgo DM ${a.datos._antes.riesgo_dm || '—'} · gestión ${a.datos._antes.gestion_bodega || '—'}`) : null,
+    a.tipo === 'CLASIF_TECNICA' && a.datos?._antes && (a.datos._antes.riesgo_dm || a.datos._antes.gestion_bodega || a.datos._antes.cantidad_tope) ? h('p', { class: 'nota' },
+      `Antes: riesgo DM ${a.datos._antes.riesgo_dm || '—'} · gestión ${a.datos._antes.gestion_bodega || '—'} · cantidad tope ${a.datos._antes.cantidad_tope || '—'}`) : null,
     a.tipo === 'INCLUIR_NT' && a.datos?._fuera_contrato ? h('div', { class: 'info-azul' }, svgIcono('pendiente'), h('span', {},
       `Aún no está en el contrato (${a.datos._fuera_contrato}). Al aprobar queda aprobado solo el precio: el usuario de creación envía a incluir el producto `
       + 'en el contrato y, cuando se cargue el contrato que lo incluye, la línea entra sola a la Maestra Tarifaria con este precio.')) : null,
@@ -1766,7 +1799,7 @@ async function panelAprobaciones(alCambiar, tipoInicial = null) {
   // clasificación técnica (2026-12-11): el químico farmacéutico aprueba en bloque las que están a la vista (p.ej. las del cargue por planilla)
   const nClasif = r.clasif_pendientes ?? porTipo.CLASIF_TECNICA ?? 0; // total real (el panel muestra hasta 500 tarjetas)
   const btnBloque = nClasif && r.puede_clasificar ? h('button', { type: 'button', class: 'btn primario chico', onclick: async () => {
-    if (!await confirmar('Aprobar en bloque', `Se aprueban las ${miles(nClasif)} clasificaciones técnicas pendientes (riesgo DM / gestión Bodega o SAF), tal como quedaron en el catálogo COD GEN.`, 'Aprobar todas')) { volver(); return; }
+    if (!await confirmar('Aprobar en bloque', `Se aprueban las ${miles(nClasif)} clasificaciones técnicas pendientes (riesgo DM / gestión Bodega o SAF / cantidad tope), tal como quedaron en el catálogo COD GEN.`, 'Aprobar todas')) { volver(); return; }
     try { const x = await api('sol_resolver_bloque', { metodo: 'POST', datos: { todas: true, aprobar: true } }); toast(`Aprobadas ${miles(x.resueltas)} clasificaciones técnicas.`); alCambiar(); }
     catch (e) { toast(e.message, true); }
     volver();
@@ -1788,12 +1821,12 @@ async function panelAprobaciones(alCambiar, tipoInicial = null) {
       if (!await confirmar('Aplicar plantilla de aprobación', `Se aprueban ${miles(s.aprobar)} y se rechazan ${miles(s.rechazar)} clasificaciones técnicas`
         + (s.sin_decision ? ` (${miles(s.sin_decision)} filas sin decisión quedan pendientes)` : '') + '. Los productos se revalidan al final.', 'Aplicar')) { volver(); return; }
       const x = await subirArchivo('clasif_excel', { modo: 'aplicar' }, archivo, () => {});
-      toast(`Plantilla aplicada: ${miles(x.resumen.aprobar)} aprobadas y ${miles(x.resumen.rechazar)} rechazadas.`); alCambiar();
+      toast(`Plantilla aplicada: ${miles(x.resumen.aprobar)} aprobadas y ${miles(x.resumen.rechazar)} corregidas por el químico.`); alCambiar();
     } catch (e) { toast(e.message, true); }
     volver();
   };
   archivoClasif.addEventListener('change', cargarClasif);
-  const btnPlantilla = nClasif && r.puede_clasificar ? h('a', { class: 'btn sec chico', href: 'api.php?accion=clasif_plantilla', title: 'Excel con las clasificaciones pendientes: escriba APROBAR o RECHAZAR (con motivo) y cárguelo' }, svgIcono('bajar'), 'Plantilla de aprobación') : null;
+  const btnPlantilla = nClasif && r.puede_clasificar ? h('a', { class: 'btn sec chico', href: 'api.php?accion=clasif_plantilla', title: 'Excel con las clasificaciones pendientes: escriba APROBAR, o RECHAZAR con el motivo y el valor correcto, y cárguelo' }, svgIcono('bajar'), 'Plantilla de aprobación') : null;
   const btnCargar = nClasif && r.puede_clasificar ? h('button', { type: 'button', class: 'btn sec chico', onclick: () => archivoClasif.click() }, svgIcono('subir'), 'Cargar plantilla') : null;
   const chips = Object.entries(porTipo).map(([t, n]) => h('button', { type: 'button', class: 'chip-estado e-gris chip-filtro', dataset: { tipo: t },
     onclick: () => { tipoSel = tipoSel === t ? null : t; pintarFiltro(); } }, `${miles(n)} ${SOL_TIPOS_APROBACION[t] || t}`));
@@ -1823,6 +1856,100 @@ async function panelAprobaciones(alCambiar, tipoInicial = null) {
     if (!dlg.open) dlg.classList.remove('ancho');
   }, { once: true }); // si ya se abrió otra ventana, no se toca
   if (!dlg.open) dlg.showModal();
+}
+
+// ------------------------------------------------------------------ laboratorio de los PLU ya creados (2026-12-18)
+const LAB_PLU_ORIGEN = { SIN_CATALOGO: ['Sin laboratorio', 'error'], SIESA_NOMBRE: ['Nombre de SIESA', 'alerta'], INACTIVO: ['Inactivo sin activo igual', 'alerta'],
+  ASIGNADO: ['Asignado a mano', 'ok'], SIESA: ['Automático por SIESA', 'info'], REPETIDO: ['Repetido: va al activo', 'info'] };
+/**
+ * Asigna el laboratorio ACTIVO a un código de laboratorio de PLU que no es de un laboratorio activo (se eliminó o inactivó por repetido).
+ * El PLU no se modifica: la Maestra Tarifaria muestra el laboratorio y el CODIGO LABORATORIO del activo. Vacío = quitar lo asignado.
+ */
+function asignarLaboratorioPlu(c, laboratorios, alGuardar) {
+  const asignado = c.origen === 'ASIGNADO';
+  dialogo({
+    titulo: `Laboratorio del código ${c.codigo_plu} de los PLU`,
+    texto: `${miles(c.filas)} filas de la Maestra Tarifaria tienen PLU terminados en _${c.codigo_plu}${c.ejemplos?.length ? ` (p.ej. ${c.ejemplos[0]})` : ''}. `
+      + (c.laboratorio_siesa ? `En el Maestro SIESA dicen «${c.laboratorio_siesa}». ` : '')
+      + 'Elija el laboratorio ACTIVO que les corresponde: la Maestra Tarifaria muestra ese laboratorio y su código. Los PLU ya creados no se modifican.',
+    campos: [{ nombre: 'laboratorio', etiqueta: 'Laboratorio activo', valor: asignado || c.origen === 'SIESA' ? c.laboratorio : '', sugerencias: laboratorios,
+      placeholder: 'Escriba para buscar…', ayuda: asignado ? 'Déjelo vacío para quitar lo asignado (vuelve a lo automático de SIESA).' : 'Solo laboratorios activos del catálogo.' }],
+    aceptar: 'Asignar',
+    alEnviar: async (v) => {
+      if (!v.laboratorio.trim() && !asignado) throw new Error('Elija el laboratorio.');
+      const r = await api('nt_laboratorio_plu_asignar', { metodo: 'POST', datos: { codigo_plu: c.codigo_plu, laboratorio: v.laboratorio } });
+      toast(r.laboratorio ? `Código ${c.codigo_plu}: ${r.laboratorio} (código ${r.laboratorio_codigo}).` : `Código ${c.codigo_plu}: se quitó el laboratorio asignado.`);
+      if (alGuardar) alGuardar();
+    },
+  });
+}
+
+/** Ventana ancha con encabezado (título, nota, ✕), contenido y pie «Cerrar», como las aprobaciones. */
+function ventanaAncha(titulo, nota, ...contenido) {
+  const dlg = $('#dialogo'); const form = $('#dialogo-form');
+  dlg.onclose = null; dlg.oncancel = null;
+  const encabezado = h('div', { class: 'form-encabezado' }, h('div', {}, h('h2', {}, titulo), h('p', { class: 'nota' }, nota)),
+    h('button', { type: 'button', class: 'btn-icono cerrar-x', 'aria-label': 'Cerrar', onclick: () => dlg.close() }, '✕'));
+  form.replaceChildren(encabezado, ...contenido,
+    h('div', { class: 'form-pie' }, h('span', { class: 'espacio' }), h('button', { class: 'btn sec', value: 'cancelar', formnovalidate: true }, 'Cerrar')));
+  form.onsubmit = () => {};
+  form.classList.add('form-producto');
+  dlg.classList.add('ancho');
+  dlg.addEventListener('close', () => {
+    if (!dlg.open || !form.contains(encabezado)) form.classList.remove('form-producto');
+    if (!dlg.open) dlg.classList.remove('ancho');
+  }, { once: true });
+  if (!dlg.open) dlg.showModal();
+}
+
+/**
+ * Códigos de laboratorio de los PLU que no son de un laboratorio activo: los resueltos solos (por SIESA o por repetido), los que
+ * muestran el nombre de SIESA y los asignados a mano. Se puede asignar o cambiar el laboratorio activo de cada código.
+ */
+async function panelLaboratoriosPlu(alCambiar) {
+  const r = await api('nt_laboratorios_plu');
+  const volver = () => { if (alCambiar) alCambiar(); setTimeout(() => panelLaboratoriosPlu(alCambiar), 60); };
+  const n = (o) => r.codigos.filter((c) => o.includes(c.origen)).length;
+  const filas = r.codigos.map((c) => h('tr', {},
+    h('td', {}, c.origen === 'REPETIDO' ? '' : h('button', { type: 'button', class: 'btn sec chico', onclick: () => asignarLaboratorioPlu(c, r.laboratorios, volver) },
+      ['ASIGNADO', 'SIESA'].includes(c.origen) ? 'Cambiar' : 'Asignar')),
+    h('td', { class: 'num' }, c.codigo_plu), h('td', {}, chip(...(LAB_PLU_ORIGEN[c.origen] || [c.origen, 'gris']))),
+    h('td', { title: c.laboratorio ?? '' }, c.laboratorio ?? ''), h('td', { class: 'num' }, c.origen === 'SIN_CATALOGO' ? '' : String(c.laboratorio_codigo ?? '')),
+    h('td', { class: 'num' }, miles(c.filas)), h('td', { class: 'corta', title: c.ejemplos.join('\n') }, c.ejemplos[0] ?? '')));
+  ventanaAncha('Laboratorio de los PLU ya creados', 'Los PLU no se modifican. Asignar o cambiar es opcional.',
+    h('div', { class: 'panel-lab' },
+      h('div', { class: 'resumen-estados' }, chip(`${miles(n(['SIESA', 'REPETIDO']))} automáticos`, 'info'), chip(`${miles(n(['SIESA_NOMBRE']))} con nombre de SIESA`, 'alerta'),
+        chip(`${miles(n(['ASIGNADO']))} a mano`, 'ok'), n(['SIN_CATALOGO', 'INACTIVO']) ? chip(`${miles(n(['SIN_CATALOGO', 'INACTIVO']))} sin nombre`, 'error') : ''),
+      r.codigos.length ? tablaConFiltros(['', 'Código PLU', 'Estado', 'Laboratorio', 'Código', 'Filas', 'Ejemplo'], filas, { sinFiltro: [0], alto: 460, clave: 'lab_plu2' })
+        : h('div', { class: 'vacio-caja' }, svgIcono('ok', 'ico-vacio'), h('p', { class: 'nota' }, 'Todos los PLU tienen un laboratorio activo.'))));
+}
+
+/**
+ * Laboratorios ACTIVOS repetidos en el catálogo (pedido del usuario, 2026-12-18): por grupo, con el uso de cada código, para dejar
+ * uno solo. Los demás se inactivan y su código queda asignado al que se conserva (los PLU ya creados no cambian).
+ */
+async function panelLaboratoriosRepetidos(alCambiar) {
+  const r = await api('laboratorio_repetidos');
+  const volver = () => { if (alCambiar) alCambiar(); setTimeout(() => panelLaboratoriosRepetidos(alCambiar), 60); };
+  const grupos = {};
+  for (const x of r.filas) (grupos[x.grupo] ||= []).push(x);
+  const dejar = async (x) => {
+    const otros = grupos[x.grupo].filter((y) => y.id !== x.id);
+    const ok = await confirmar('Dejar un solo laboratorio',
+      `Queda ${x.codigo} ${x.nombre}. Se inactiva${otros.length > 1 ? 'n' : ''}: ${otros.map((y) => `${y.codigo} ${y.nombre}`).join(' · ')}. Los PLU no cambian.`, 'Dejar este');
+    if (!ok) { volver(); return; }
+    await api('laboratorio_unificar', { metodo: 'POST', datos: { conservar: x.id, quitar: otros.map((y) => y.id) } });
+    toast(`Queda ${x.codigo} ${x.nombre}.`); volver();
+  };
+  const filas = r.filas.map((x) => h('tr', { class: x.grupo % 2 ? '' : 'grupo-par' },
+    h('td', {}, h('button', { type: 'button', class: 'btn sec chico', onclick: () => dejar(x) }, 'Dejar este')),
+    h('td', { class: 'num' }, String(x.grupo)), h('td', { class: 'num' }, x.codigo), h('td', { title: x.nombre }, x.nombre),
+    h('td', { class: 'num' }, miles(x.siesa)), h('td', { class: 'num' }, miles(x.filas_mt)), h('td', { class: 'num' }, miles(x.productos))));
+  ventanaAncha('Laboratorios repetidos', 'En cada grupo elija el que queda; los demás se inactivan. Algunos pueden ser empresas distintas.',
+    h('div', { class: 'panel-lab' },
+      h('div', { class: 'resumen-estados' }, chip(`${miles(Object.keys(grupos).length)} grupos`, 'info'), chip(`${miles(r.filas.length)} laboratorios`, 'gris')),
+      r.filas.length ? tablaConFiltros(['', 'Grupo', 'Código', 'Laboratorio', 'SIESA', 'Filas MT', 'Productos'], filas, { sinFiltro: [0], alto: 460, clave: 'lab_rep2' })
+        : h('div', { class: 'vacio-caja' }, svgIcono('ok', 'ico-vacio'), h('p', { class: 'nota' }, 'No hay laboratorios repetidos.'))));
 }
 
 // ------------------------------------------------------------------ Maestra Tarifaria (fase 4)
@@ -2030,6 +2157,14 @@ async function pNota(c) {
     const nt10 = f.motivos.some((m) => m.codigo === 'NT10');
     const extra = [nt10 ? ['Validar CUM a mano', () => validarCum(true), 'ok'] : null,
       f.cum_validado_en ? [`Retirar validación del CUM (${String(f.cum_validado_en).slice(0, 10)})`, () => validarCum(false), 'quitar'] : null,
+      // (2026-12-18) PLU con un código de laboratorio eliminado o inactivo: asignarle el laboratorio activo (el PLU no cambia)
+      ['SIN_CATALOGO', 'SIESA_NOMBRE', 'INACTIVO', 'ASIGNADO', 'SIESA'].includes(f.laboratorio_origen) && puede('CATALOGO.EDITAR')
+        ? [`${['ASIGNADO', 'SIESA'].includes(f.laboratorio_origen) ? 'Cambiar' : 'Asignar'} laboratorio del código ${f.laboratorio_codigo_plu} del PLU`, async () => {
+          const r = await api('nt_laboratorios_plu');
+          const c = r.codigos.find((x) => x.codigo_plu === String(f.laboratorio_codigo_plu));
+          if (!c) { toast('Ese código ya tiene laboratorio activo.'); tabla.refrescar(); return; }
+          asignarLaboratorioPlu(c, r.laboratorios, () => tabla.refrescar());
+        }, 'edificio'] : null,
       ['Retirar de la Maestra Tarifaria', () => retirarLineas(1, { filas: [String(f.id)] }, false, `la línea ${f.cum_facturar} (${lineaNT(f.contrato)})`), 'quitar']].filter(Boolean);
     // activar / inactivar por PLU + CONTRATO: cada fila es «id de la línea|PLU»
     const clave = `${f.id}|${f.plu ?? ''}`;
@@ -2075,6 +2210,9 @@ async function pNota(c) {
     { titulo: 'CLASIFICACION DE ENTREGA', campo: 'clasificacion_entrega' }, // del catálogo COD GEN por COD AUF, después de los RIPS (2026-11-05)
     { titulo: 'TIPOS DE RIESGOS DM', campo: 'riesgo_dm' }, // del catálogo COD GEN por COD AUF (2026-12-11)
     { titulo: 'GESTION BODEGA O SAF', campo: 'gestion_bodega' },
+    { titulo: 'CANTIDAD TOPE', campo: 'cantidad_tope', num: true }, // del catálogo COD GEN por COD AUF (2026-12-18)
+    { titulo: 'LABORATORIO', campo: 'laboratorio' }, // por el código del PLU (COD_PRES_LAB) en el catálogo Laboratorios (2026-12-18)
+    { titulo: 'CODIGO LABORATORIO', campo: 'laboratorio_codigo' },
     { titulo: 'OBSERVACIONES', campo: 'reglas', valor: (f) => {
       // validada, con alerta o con error (pedido del usuario, 2026-11-05); la inactiva no se valida
       const m = f.motivos || [];
@@ -2460,6 +2598,8 @@ function editarNT(f, alGuardar, base = {}) {
         h('label', {}, 'Clasificación de entrega', ro(f.clasificacion_entrega || 'Sin asignar')),
         h('label', {}, 'Tipos de riesgos DM', ro(f.riesgo_dm || 'Sin asignar')),
         h('label', {}, 'Gestión Bodega o SAF', ro(f.gestion_bodega || 'Sin asignar')),
+        h('label', {}, 'Cantidad tope', ro(f.cantidad_tope || 'Sin asignar')),
+        h('label', {}, 'Laboratorio', ro(f.laboratorio_codigo ? `${f.laboratorio_codigo} · ${f.laboratorio || 'Código eliminado del catálogo: asígnele el laboratorio (menú ⋯)'}${f.laboratorio_codigo_plu && f.laboratorio_codigo_plu !== f.laboratorio_codigo ? ` (en el PLU: ${f.laboratorio_codigo_plu})` : ''}` : 'Sin PLU ni laboratorio')),
         h('label', { class: 'ancho-doble' }, 'Descripción completa', ro(f.descripcion_siesa || 'No está en el Maestro SIESA'))),
       seccion(3, 'Información INVIMA y RIPS', campo('cum', 'CUM', c.cum),
         ...DATOS_MT.map(([k, etiqueta]) => campo(`mt_${k}`, etiqueta, k === 'estado_registro' ? estadoReg : dm[k]))),
@@ -2680,7 +2820,7 @@ function panelImportarNT(abierto, alAplicar, titulo = 'Importar / actualizar des
 }
 
 const CATS = [
-  ['molecula', 'COD GEN (moléculas)', [['cod_gen_audifarma', 'Cód. Audifarma'], ['descripcion_general', 'Descripción'], ['codigo_medicar', 'Cód. Medicar'], ['concentracion_agrupada', 'Concentración'], ['principio_activo', 'Principio activo'], ['forma_farmaceutica', 'Forma'], ['via_administracion', 'Vía'], ['pos_no_pos', 'POS / NO POS'], ['excepcion_upc', 'Excepción UPC'], ['cadena_frio', 'Frío'], ['clasificacion_entrega', 'Clasificación de entrega'], ['tipo_producto', 'Tipo 714/799'], ['riesgo_dm', 'Tipos de riesgos DM'], ['gestion_bodega', 'Gestión Bodega o SAF'], ['activo', 'Estado']]],
+  ['molecula', 'COD GEN (moléculas)', [['cod_gen_audifarma', 'Cód. Audifarma'], ['descripcion_general', 'Descripción'], ['codigo_medicar', 'Cód. Medicar'], ['concentracion_agrupada', 'Concentración'], ['principio_activo', 'Principio activo'], ['forma_farmaceutica', 'Forma'], ['via_administracion', 'Vía'], ['pos_no_pos', 'POS / NO POS'], ['excepcion_upc', 'Excepción UPC'], ['cadena_frio', 'Frío'], ['clasificacion_entrega', 'Clasificación de entrega'], ['tipo_producto', 'Tipo 714/799'], ['riesgo_dm', 'Tipos de riesgos DM'], ['gestion_bodega', 'Gestión Bodega o SAF'], ['cantidad_tope', 'Cantidad tope'], ['activo', 'Estado']]],
   ['laboratorio', 'Laboratorios', [['codigo', 'Código'], ['nombre', 'Laboratorio'], ['activo', 'Estado']]],
   ['presentacion', 'Presentaciones', [['codigo', 'Código'], ['presentacion_agrupada', 'Presentación'], ['unidad_orden', 'Unidad de orden'], ['activo', 'Estado']]],
   ['subplan', 'Subplanes Medicar', [['id_subplan', 'ID'], ['nombre', 'Subplán'], ['clasificacion', 'Clasificación'], ['fuente', 'Fuente de precio'], ['activo', 'Estado']]],
@@ -3216,7 +3356,7 @@ function editarMolecula(f, sug, alGuardar, pre = {}) {
     clasificacion_entrega: (() => { const e = h('select', { required: !f }, h('option', { value: '' }, f ? 'Sin asignar' : 'Seleccione…'),
       ...(sug.listas.clasificacion_entrega || []).map((o) => h('option', { value: o }, o === 'MTOS DE APLICACION' ? 'MTOS DE APLICACIÓN' : o)));
       e.value = f?.clasificacion_entrega ?? ''; return e; })(),
-    cantidad_tope: txt(f?.cantidad_tope, { type: 'number', min: '0' }),
+    cantidad_tope: txt(f?.cantidad_tope, { type: 'number', min: '0', max: '999999', step: '1', inputmode: 'numeric' }), // solo números (2026-12-18)
     tipo_producto: selOpc(f?.tipo_producto, sug.listas.tipo_producto, !f, { 714: '714 · Medicamentos', 799: '799 · Insumos' }),
     riesgo_dm: selOpc(f?.riesgo_dm, sug.listas.riesgo_dm, false),
     gestion_bodega: selOpc(f?.gestion_bodega, sug.listas.gestion_bodega, false, { 'TODOS LOS EF': 'TODOS LOS EF' }),
@@ -3284,7 +3424,19 @@ function editarMolecula(f, sug, alGuardar, pre = {}) {
   form.replaceChildren(encabezado,
     h('div', { class: 'form-cuerpo' },
       motivoRechazo ? h('section', { class: 'seccion-form' }, h('div', { class: 'lista-val' }, h('div', { class: 'val-item v-error' },
-        h('div', { class: 'val-cab' }, svgIcono('error'), h('strong', {}, 'Rechazado por el Administrador:'), h('span', {}, ` ${motivoRechazo}. Corrija y envíe de nuevo.`))))) : null,
+        h('div', { class: 'val-cab' }, svgIcono('error'), h('strong', {}, 'Rechazado por el Administrador:'),
+          h('span', {}, propone ? ` ${motivoRechazo}. Corrija y envíe de nuevo.` : ` ${motivoRechazo}. Si lo revisó y está correcto, revierta el rechazo.`),
+          // (2026-12-18) el Administrador revisa un rechazo (p.ej. «duplicado») y está correcto: lo revierte y queda aprobado
+          propone ? null : h('button', { type: 'button', class: 'btn sec chico', style: 'margin-left:auto', onclick: () => dialogo({
+            titulo: `Revertir el rechazo del COD GEN ${f.cod_gen_audifarma}`,
+            texto: `Fue rechazado con el motivo «${motivoRechazo}». Al revertirlo queda APROBADO y activo, y las solicitudes de creación que lo usan se revalidan. El rechazo anterior queda en auditoría.`,
+            campos: [{ nombre: 'motivo', etiqueta: 'Por qué se revierte', requerido: true, placeholder: 'p.ej. Revisado: no está duplicado' }],
+            aceptar: 'Revertir y aprobar',
+            alEnviar: async (v) => {
+              await api('sol_revertir_rechazo', { metodo: 'POST', datos: { tipo: 'MOLECULA', clave: f.cod_gen_audifarma, motivo: v.motivo } });
+              toast(`COD GEN ${f.cod_gen_audifarma} aprobado: se revirtió el rechazo.`); alGuardar();
+            },
+          }) }, svgIcono('ok'), 'Revertir el rechazo y aprobar'))))) : null,
       repetido ? h('section', { class: 'seccion-form' }, h('div', { class: 'lista-val' }, h('div', { class: 'val-item v-error' },
         h('div', { class: 'val-cab' }, svgIcono('error'), h('strong', {}, `Código Medicar ${repetido.codigo} repetido`), txtRep, btnRep)))) : null,
       seccion(1, 'Identificación',
@@ -3318,7 +3470,7 @@ function editarMolecula(f, sug, alGuardar, pre = {}) {
   // la nota de la excepción UPC se muestra solo con «POS Y NO POS»
   const verExcepcion = () => { const z = form.querySelector('[data-excepcion]'); if (z) z.hidden = c.pos_no_pos.value !== 'POS Y NO POS'; };
   c.pos_no_pos.addEventListener('change', verExcepcion); verExcepcion();
-  if (soloClasif) Object.keys(c).filter((k) => !['riesgo_dm', 'gestion_bodega'].includes(k)).forEach((k) => { const e = nombreDe(k); if (e) e.disabled = true; });
+  if (soloClasif) Object.keys(c).filter((k) => !['riesgo_dm', 'gestion_bodega', 'cantidad_tope'].includes(k)).forEach((k) => { const e = nombreDe(k); if (e) e.disabled = true; });
   form.onsubmit = async (ev) => {
     if (ev.submitter?.value === 'cancelar') return;
     ev.preventDefault(); err.textContent = '';
@@ -3400,6 +3552,35 @@ async function pCatalogos(c) {
           : f.clasif_aprobacion === 'RECHAZADO' ? chip('Rechazada químico', 'error') : '') : null,
     }));
     // químico farmacéutico / Administrador: aprobaciones de la clasificación técnica (riesgo DM y gestión), desde el catálogo COD GEN
+    // (2026-12-18) códigos de laboratorio de PLU ya creados que se eliminaron por repetidos: se les asigna el laboratorio activo
+    if (k === 'laboratorio' && puede('CATALOGO.EDITAR')) {
+      // (2026-12-18) tarjetas: laboratorio de los PLU ya creados y laboratorios repetidos, con sus conteos
+      const tarjeta = (tono, ic, titulo, abrir) => {
+        const valor = h('div', { class: 'valor' }, '…'); const etq = h('div', { class: 'etq' }, 'Contando…'); const pie = h('div', { class: 'kpi-pie' });
+        const t = h('button', { type: 'button', class: `tarjeta kpi2 tarjeta-accion ${tono}`, onclick: abrir },
+          h('span', { class: 'kpi-icono' }, svgIcono(ic)),
+          h('div', { class: 'tarjeta-accion-txt' }, h('div', { class: 'tarjeta-accion-tit' }, titulo), h('div', { class: 'tarjeta-accion-num' }, valor, etq), pie),
+          h('span', { class: 'tarjeta-accion-ir', 'aria-hidden': 'true' }, '›'));
+        return { t, valor, etq, pie };
+      };
+      const cPlu = tarjeta('t-naranja', 'edificio', 'Laboratorio de los PLU ya creados', () => panelLaboratoriosPlu(() => pintar()));
+      const cRep = tarjeta('t-morado', 'capas', 'Laboratorios repetidos', () => panelLaboratoriosRepetidos(() => pintar()));
+      zona.append(h('div', { class: 'tarjetas-accion' }, cPlu.t, cRep.t));
+      api('laboratorio_resumen').then((r) => {
+        const n = (o) => r.plu[o] || { codigos: 0, filas: 0 };
+        const sn = n('SIESA_NOMBRE'); const auto = { codigos: n('SIESA').codigos + n('REPETIDO').codigos, filas: n('SIESA').filas + n('REPETIDO').filas };
+        const sin = { codigos: n('SIN_CATALOGO').codigos + n('INACTIVO').codigos };
+        cPlu.valor.textContent = miles(sn.codigos + sin.codigos);
+        cPlu.etq.textContent = sn.codigos + sin.codigos === 1 ? 'código con el nombre de SIESA' : 'códigos con el nombre de SIESA';
+        cPlu.pie.textContent = `${miles(auto.codigos)} automáticos · ${miles(n('ASIGNADO').codigos)} a mano`
+          + (sin.codigos ? ` · ${miles(sin.codigos)} sin nombre` : '');
+        const g = r.repetidos.grupos;
+        cRep.valor.textContent = miles(g);
+        cRep.etq.textContent = g === 1 ? 'grupo por revisar' : 'grupos por revisar';
+        cRep.pie.textContent = g ? `${miles(r.repetidos.laboratorios)} laboratorios` : 'Sin repetidos';
+        cRep.t.classList.toggle('t-verde', !g); cRep.t.classList.toggle('t-morado', !!g);
+      }).catch(() => { for (const c of [cPlu, cRep]) { c.valor.textContent = ''; c.etq.textContent = 'Abrir para ver el detalle'; } });
+    }
     if (k === 'molecula' && puede('CLASIFICACION.APROBAR')) {
       const btnClasif = h('button', { type: 'button', class: 'btn sec resaltado', hidden: true, onclick: () => panelAprobaciones(() => pintar(), 'CLASIF_TECNICA') }, svgIcono('aprobar'));
       zona.append(h('div', { class: 'cat-nuevo' }, btnClasif));

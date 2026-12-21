@@ -91,6 +91,37 @@ function laboratorio_clave(?string $nombre): string {
     return preg_replace('/[^A-Z0-9]/', '', strtr(mb_strtoupper((string) $nombre), ['Á' => 'A', 'É' => 'E', 'Í' => 'I', 'Ó' => 'O', 'Ú' => 'U', 'Ñ' => 'N']));
 }
 
+/**
+ * Nombre base de un laboratorio para cruzarlo con otros nombres (2026-12-18): sin signos, sin la forma societaria (S.A., S.A.S., LTDA,
+ * INC, CORP, GMBH, AG, LLC…) ni palabras de relleno (DE, LA, EL, Y, CO). «LABORATORIOS DELTA S.A.» = «LABORATORIOS DELTA S.A.S.».
+ */
+function laboratorio_base(?string $nombre): string {
+    $n = strtr(mb_strtoupper((string) $nombre), ['Á' => 'A', 'É' => 'E', 'Í' => 'I', 'Ó' => 'O', 'Ú' => 'U', 'Ñ' => 'N']);
+    $n = preg_replace('/[^A-Z0-9 ]/', ' ', $n);
+    $n = preg_replace('/\b(S ?A ?S|S ?A|LTDA|LTD|INC|CORP|GMBH|AG|LLC|SAS|SA|DE|LA|EL|Y|CO)\b/', ' ', $n);
+    return preg_replace('/\s+/', '', $n);
+}
+
+/**
+ * Laboratorio ACTIVO que corresponde a un nombre escrito de otra forma (p.ej. el MED-LABORATORIO del Maestro SIESA), o null.
+ * Igual por nombre base; si no, el único activo cuyo nombre base empieza por el otro (los dos de al menos 10 letras, p.ej. un nombre
+ * cortado a 40 caracteres en SIESA). Si hay varios posibles, null: no se adivina.
+ * @param array<string, list<array>> $porBase activos agrupados por laboratorio_base
+ */
+function laboratorio_por_base(array $porBase, ?string $nombre): ?array {
+    $k = laboratorio_base($nombre);
+    if ($k === '') return null;
+    $m = $porBase[$k] ?? [];
+    if (!$m && strlen($k) >= 10) foreach ($porBase as $kk => $v) if (strlen($kk) >= 10 && (str_starts_with($kk, $k) || str_starts_with($k, $kk))) $m = array_merge($m, $v);
+    // nombre cortado (SIESA guarda hasta 40 caracteres, p.ej. «LABORATORIO INTERNACIONAL DE COLOMBIA S.»): sin la última palabra, que
+    // puede venir a medias, el único activo cuyo nombre empieza igual (2026-12-18)
+    $txt = trim((string) $nombre);
+    if (!$m && mb_strlen($txt) >= 38 && ($sin = preg_replace('/\s+\S*$/u', '', $txt)) !== $txt && strlen($k2 = laboratorio_base($sin)) >= 10) {
+        foreach ($porBase as $kk => $v) if (str_starts_with($kk, $k2)) $m = array_merge($m, $v);
+    }
+    return count($m) === 1 ? $m[0] : null;
+}
+
 /** Laboratorio ACTIVO con el mismo nombre (sin importar puntos ni espacios), o null. */
 function laboratorio_activo_por_nombre(PDO $pdo, ?string $nombre): ?array {
     $clave = laboratorio_clave($nombre);
@@ -128,6 +159,77 @@ function laboratorio_depurar(PDO $pdo, ?int $usuarioId): array {
         }
     }
     return $res;
+}
+
+/**
+ * Laboratorios ACTIVOS repetidos (pedido del usuario, 2026-12-18): mismo nombre base (sin signos, S.A., S.A.S., LTDA…), o uno
+ * cuyo nombre base empieza por el del otro (los dos de al menos 10 letras). Por cada uno: cuántos ítems de SIESA, filas de la
+ * Maestra Tarifaria y productos creados usan su código, para decidir cuál queda.
+ */
+function laboratorio_repetidos(PDO $pdo): array {
+    $labs = $pdo->query('SELECT id, codigo, nombre FROM cat_laboratorio WHERE activo = 1 ORDER BY id')->fetchAll();
+    $padre = [];
+    $raiz = function ($k) use (&$padre, &$raiz) { return ($padre[$k] ?? $k) === $k ? $k : ($padre[$k] = $raiz($padre[$k])); };
+    $bases = [];
+    foreach ($labs as $l) { $b = laboratorio_base($l['nombre']); if ($b !== '') $bases[$b][] = $l; }
+    $ks = array_keys($bases);
+    foreach ($ks as $a) foreach ($ks as $b) {
+        if ($a < $b && strlen($a) >= 10 && strlen($b) >= 10 && (str_starts_with($a, $b) || str_starts_with($b, $a))) $padre[$raiz($a)] = $raiz($b);
+    }
+    $grupos = [];
+    foreach ($bases as $b => $ls) foreach ($ls as $l) $grupos[$raiz($b)][] = $l;
+    $grupos = array_values(array_filter($grupos, fn($g) => count($g) > 1));
+    if (!$grupos) return [];
+    // uso de cada código: ítems del Maestro SIESA, filas de la Maestra Tarifaria (por el código del PLU) y productos creados
+    $siesa = []; $mt = []; $prod = [];
+    $cs = function_exists('_carga_vigente') ? _carga_vigente($pdo, 'MAESTRO_SIESA') : 0;
+    if ($cs) { $st = $pdo->prepare('SELECT referencia FROM ref_siesa_item WHERE carga_id = ?'); $st->execute([$cs]);
+        foreach ($st as $r) if (($c = nt_laboratorio_de_plu((string) $r['referencia'])) !== null) $siesa[(int) $c] = ($siesa[(int) $c] ?? 0) + 1; }
+    if (function_exists('nt_calcular')) foreach (nt_filas_por_plu(nt_calcular($pdo)['filas']) as $f) if (($c = $f['laboratorio_codigo_plu'] ?? null) !== null) $mt[(int) $c] = ($mt[(int) $c] ?? 0) + 1;
+    foreach ($pdo->query('SELECT codigo_producto_completo FROM prod_producto') as $r) if (($c = nt_laboratorio_de_plu((string) $r['codigo_producto_completo'])) !== null) $prod[(int) $c] = ($prod[(int) $c] ?? 0) + 1;
+    $out = [];
+    foreach ($grupos as $n => $g) {
+        foreach ($g as $l) $out[] = ['grupo' => $n + 1, 'id' => (int) $l['id'], 'codigo' => (string) $l['codigo'], 'nombre' => $l['nombre'],
+            'siesa' => $siesa[(int) $l['codigo']] ?? 0, 'filas_mt' => $mt[(int) $l['codigo']] ?? 0, 'productos' => $prod[(int) $l['codigo']] ?? 0, 'en_grupo' => count($g)];
+    }
+    return $out;
+}
+
+/**
+ * Deja un solo laboratorio de unos repetidos (pedido del usuario, 2026-12-18): los demás se INACTIVAN (no se borran: sus códigos
+ * siguen en los PLU ya creados) y su código queda asignado al que se conserva (cat_laboratorio_plu), así la Maestra Tarifaria
+ * muestra el que queda. Los PLU no se modifican. Queda en auditoría.
+ */
+function laboratorio_unificar(PDO $pdo, int $conservarId, array $quitarIds, int $usuarioId): array {
+    $fila = function (int $id) use ($pdo) { $st = $pdo->prepare('SELECT * FROM cat_laboratorio WHERE id = ?'); $st->execute([$id]); return $st->fetch() ?: null; };
+    $queda = $fila($conservarId);
+    if (!$queda || !(int) $queda['activo']) throw new ErrorApi('El laboratorio que se conserva no existe o está inactivo.', 422);
+    $quitarIds = array_values(array_unique(array_filter(array_map('intval', $quitarIds), fn($x) => $x > 0 && $x !== $conservarId)));
+    if (!$quitarIds) throw new ErrorApi('Indique los laboratorios repetidos que se inactivan.', 422);
+    $res = [];
+    foreach ($quitarIds as $id) {
+        $x = $fila($id);
+        if (!$x || !(int) $x['activo']) throw new ErrorApi("El laboratorio $id no existe o ya está inactivo.", 422);
+        $pdo->prepare('UPDATE cat_laboratorio SET activo = 0, actualizado_en = ? WHERE id = ?')->execute([ahora(), $id]);
+        $cod = (string) (int) $x['codigo'];
+        $st = $pdo->prepare('SELECT id FROM cat_laboratorio_plu WHERE codigo_plu = ?'); $st->execute([$cod]);
+        if ($e = $st->fetchColumn()) $pdo->prepare('UPDATE cat_laboratorio_plu SET laboratorio_id = ?, actualizado_por = ?, actualizado_en = ? WHERE id = ?')->execute([$conservarId, $usuarioId, ahora(), $e]);
+        else insertar($pdo, 'cat_laboratorio_plu', ['codigo_plu' => $cod, 'laboratorio_id' => $conservarId, 'actualizado_por' => $usuarioId, 'actualizado_en' => ahora()]);
+        // lo que estaba asignado al que se inactiva pasa al que queda
+        $pdo->prepare('UPDATE cat_laboratorio_plu SET laboratorio_id = ?, actualizado_por = ?, actualizado_en = ? WHERE laboratorio_id = ?')->execute([$conservarId, $usuarioId, ahora(), $id]);
+        auditar($usuarioId, 'LABORATORIO_UNIFICAR', 'cat_laboratorio', $id, ['activo' => 1, 'codigo' => $x['codigo'], 'nombre' => $x['nombre']],
+            ['activo' => 0, 'queda' => "{$queda['codigo']} {$queda['nombre']}"]);
+        $res[] = ['codigo' => $x['codigo'], 'nombre' => $x['nombre']];
+    }
+    if (function_exists('nt_calcular')) nt_calcular($pdo, true);
+    return ['queda' => ['codigo' => $queda['codigo'], 'nombre' => $queda['nombre']], 'inactivados' => $res];
+}
+
+/** Laboratorio activo que reemplaza a uno inactivado al dejar uno solo de unos repetidos (por su código), o null. */
+function laboratorio_reemplazo(PDO $pdo, $codigo): ?array {
+    $st = $pdo->prepare('SELECT l.id, l.codigo, l.nombre, l.activo FROM cat_laboratorio_plu p JOIN cat_laboratorio l ON l.id = p.laboratorio_id WHERE p.codigo_plu = ? AND l.activo = 1');
+    $st->execute([(string) (int) $codigo]);
+    return $st->fetch() ?: null;
 }
 
 function laboratorio_guardar(PDO $pdo, array $in, int $usuarioId): array {
@@ -240,7 +342,7 @@ function molecula_clasif_resumen(PDO $pdo): array {
 }
 
 /** Campos de la clasificación técnica del COD GEN que aprueba el químico farmacéutico (pedido del usuario, 2026-12-11). */
-const MOLECULA_CLASIF_TECNICA = ['riesgo_dm', 'gestion_bodega'];
+const MOLECULA_CLASIF_TECNICA = ['riesgo_dm', 'gestion_bodega', 'cantidad_tope']; // cantidad tope: pedido del usuario, 2026-12-18
 
 /**
  * Si cambió la clasificación técnica (tipo de riesgo DM o gestión Bodega / SAF), queda PENDIENTE de aprobación del químico farmacéutico
@@ -249,19 +351,49 @@ const MOLECULA_CLASIF_TECNICA = ['riesgo_dm', 'gestion_bodega'];
  */
 function molecula_clasif_pedir(PDO $pdo, ?array $antes, array $despues, int $usuarioId, ?int $itemId = null): bool {
     $v = fn(?array $f, string $k) => trim((string) ($f[$k] ?? ''));
+    // cantidad tope (2026-12-18): entero; vacío y 0 son lo mismo (sin tope)
+    $tope = fn(?array $f) => ($t = preg_replace('/\.0+$/', '', $v($f, 'cantidad_tope'))) === '' || !ctype_digit($t) || (int) $t === 0 ? ($t !== '' && !ctype_digit($t) ? $t : '') : (string) (int) $t;
     $cambio = false;
-    foreach (MOLECULA_CLASIF_TECNICA as $k) if (mb_strtoupper($v($antes, $k)) !== mb_strtoupper($v($despues, $k))) $cambio = true;
-    if (!$cambio) return false;
+    foreach (['riesgo_dm', 'gestion_bodega'] as $k) if (mb_strtoupper($v($antes, $k)) !== mb_strtoupper($v($despues, $k))) $cambio = true;
+    $cambioTope = $tope($antes) !== $tope($despues);
+    if (!$cambio && !$cambioTope) return false;
     $sinAntes = $v($antes, 'riesgo_dm') === '' && $v($antes, 'gestion_bodega') === '';
-    if ($sinAntes && $v($despues, 'gestion_bodega') === '' && in_array($v($despues, 'riesgo_dm'), ['', 'NO APLICA'], true)) return false;
+    if (!$cambioTope && $sinAntes && $v($despues, 'gestion_bodega') === '' && in_array($v($despues, 'riesgo_dm'), ['', 'NO APLICA'], true)) return false;
     if (!function_exists('_sol_pedir')) require_once __DIR__ . '/solicitudes.php';
     $cod = mb_strtoupper($v($despues, 'cod_gen_audifarma'));
     $pdo->prepare("UPDATE cat_molecula SET clasif_aprobacion = 'PENDIENTE' WHERE id = ?")->execute([$despues['id']]);
     _sol_pedir($pdo, $itemId, 'CLASIF_TECNICA', $cod, ['cod_gen_audifarma' => $cod, 'descripcion_general' => $despues['descripcion_general'] ?? null,
         'tipo_producto' => $despues['tipo_producto'] ?? null, 'riesgo_dm' => $v($despues, 'riesgo_dm') ?: null, 'gestion_bodega' => $v($despues, 'gestion_bodega') ?: null,
-        '_antes' => ['riesgo_dm' => $v($antes, 'riesgo_dm') ?: null, 'gestion_bodega' => $v($antes, 'gestion_bodega') ?: null]], $usuarioId);
+        'cantidad_tope' => $tope($despues) ?: null,
+        '_antes' => ['riesgo_dm' => $v($antes, 'riesgo_dm') ?: null, 'gestion_bodega' => $v($antes, 'gestion_bodega') ?: null, 'cantidad_tope' => $tope($antes) ?: null]], $usuarioId);
     return true;
 }
+/**
+ * Corrección del químico farmacéutico al rechazar la clasificación técnica (pedido del usuario, 2026-12-18): escribe el valor que debe ir
+ * (riesgo DM, gestión Bodega / SAF, cantidad tope); el que no envía queda como está. Valida listas, la regla del 799 y que la cantidad tope
+ * sea solo numérica. Devuelve los valores corregidos; error si no cambia nada.
+ */
+function clasif_correccion(array $m, array $aj): array {
+    $act = ['riesgo_dm' => normalizar_lista((string) $m['riesgo_dm']), 'gestion_bodega' => normalizar_lista((string) $m['gestion_bodega']),
+            'cantidad_tope' => trim((string) $m['cantidad_tope'])];
+    $n = $act;
+    foreach (['riesgo_dm', 'gestion_bodega'] as $k) if (array_key_exists($k, $aj)) {
+        $n[$k] = normalizar_lista((string) $aj[$k]);
+        if ($n[$k] !== '' && !in_array($n[$k], MOLECULA_LISTAS[$k], true))
+            throw new ErrorApi(($k === 'riesgo_dm' ? 'Tipo de riesgo DM' : 'Gestión Bodega o SAF') . " «{$aj[$k]}» no válido: use " . implode(', ', MOLECULA_LISTAS[$k]) . '.', 422);
+    }
+    if (array_key_exists('cantidad_tope', $aj)) {
+        $t = preg_replace('/\.0+$/', '', trim((string) $aj['cantidad_tope']));
+        if ($t !== '' && !preg_match('/^\d{1,6}$/', $t)) throw new ErrorApi('La cantidad tope es solo numérica (número entero, sin letras ni decimales).', 422);
+        $n['cantidad_tope'] = $t === '' ? '' : (string) (int) $t;
+    }
+    [, $n['riesgo_dm'], $n['gestion_bodega']] = molecula_reglas_dm(trim((string) $m['tipo_producto']), $n['riesgo_dm'], $n['gestion_bodega'], false);
+    $mismo = $n['riesgo_dm'] === $act['riesgo_dm'] && $n['gestion_bodega'] === $act['gestion_bodega']
+        && ($n['cantidad_tope'] === '' ? '' : (string) (int) $n['cantidad_tope']) === ($act['cantidad_tope'] === '' || !ctype_digit($act['cantidad_tope']) ? $act['cantidad_tope'] : (string) (int) $act['cantidad_tope']);
+    if ($mismo) throw new ErrorApi('Para rechazar escriba el valor correcto: lo que indicó es igual a lo registrado.', 422);
+    return $n;
+}
+
 /** Valor de lista comparable: mayúsculas, sin tildes ni espacios repetidos («Mtos de Aplicación» = MTOS DE APLICACION). */
 function normalizar_lista(?string $v): string {
     return strtr(normalizar_texto($v), ['Á' => 'A', 'É' => 'E', 'Í' => 'I', 'Ó' => 'O', 'Ú' => 'U']);
