@@ -193,9 +193,11 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
     // CUM <-> ID MUTUAL: Maestra Mutual Ser (decisión del usuario: una sola base de Mutual, automática)
     $cums = [];
     $atcMutual = []; // ATC por CUM: se usa cuando el ítem de SIESA no lo tiene
-    $st = $pdo->prepare("SELECT cum, id_mutual, codigo_atc FROM ref_medicamentos_mutual WHERE carga_id = ? AND cum IN ($sub) ORDER BY id");
+    $nombreMutual = []; // NOMBRE COMERCIAL por CUM (Maestra Mutual Ser), para la API de la Maestra
+    $st = $pdo->prepare("SELECT cum, id_mutual, codigo_atc, nombre_comercial FROM ref_medicamentos_mutual WHERE carga_id = ? AND cum IN ($sub) ORDER BY id");
     $st->execute([$cargas['MEDICAMENTOS_MUTUAL']]);
-    foreach ($st as $r) { $cums[$r['cum']][_u($r['id_mutual'])] = true; if (trim((string) $r['codigo_atc']) !== '') $atcMutual[_u($r['cum'])] ??= trim($r['codigo_atc']); }
+    foreach ($st as $r) { $cums[$r['cum']][_u($r['id_mutual'])] = true; if (trim((string) $r['codigo_atc']) !== '') $atcMutual[_u($r['cum'])] ??= trim($r['codigo_atc']);
+        if (trim((string) $r['nombre_comercial']) !== '') $nombreMutual[_u($r['cum'])] ??= trim($r['nombre_comercial']); }
 
     $invima = [];
     $st = $pdo->prepare("SELECT cum, estado_cum, estado_registro, registro_sanitario FROM ref_invima_cum WHERE carga_id = ? AND cum IN ($sub) ORDER BY id");
@@ -203,7 +205,8 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
     foreach ($st as $r) $invima[$r['cum']] = $r;
 
     $siesa = [];
-    $st = $pdo->prepare("SELECT cum, referencia, descripcion, grupo_impositivo, estado, forma_farmaceutica_rips AS ffm, concentracion_rips AS umm, unidad_medida_rips AS upr, codigo_atc AS atc
+    $st = $pdo->prepare("SELECT cum, referencia, descripcion, grupo_impositivo, estado, forma_farmaceutica_rips AS ffm, concentracion_rips AS umm, unidad_medida_rips AS upr, codigo_atc AS atc,
+                                codigo_generico_auxiliar AS cum_aux, unidad_orden, tipo_inventario
                          FROM ref_siesa_item WHERE carga_id = ? AND cum IN ($sub) ORDER BY id");
     $st->execute([$cargas['MAESTRO_SIESA']]);
     foreach ($st as $r) {
@@ -216,7 +219,8 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
     // Insumos y nutricionales (CUM FACTURAR sin formato de CUM): en SIESA no llevan CUM; el código de la Maestra Tarifaria es el
     // MED-CODIGO GENERICO AUDIFARMA del ítem.
     $siesaGen = [];
-    $st = $pdo->prepare("SELECT cod_gen_audifarma, referencia, descripcion, estado, forma_farmaceutica_rips AS ffm, concentracion_rips AS umm, unidad_medida_rips AS upr, codigo_atc AS atc
+    $st = $pdo->prepare("SELECT cod_gen_audifarma, referencia, descripcion, estado, forma_farmaceutica_rips AS ffm, concentracion_rips AS umm, unidad_medida_rips AS upr, codigo_atc AS atc,
+                                codigo_generico_auxiliar AS cum_aux, unidad_orden, tipo_inventario
                          FROM ref_siesa_item WHERE carga_id = ? AND cod_gen_audifarma IN ($sub) ORDER BY id");
     $st->execute([$cargas['MAESTRO_SIESA']]);
     foreach ($st as $r) $siesaGen[_u($r['cod_gen_audifarma'])][] = $r;
@@ -246,12 +250,13 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
     $codGen = array_fill_keys(array_map('_u', $pdo->query('SELECT cod_gen_audifarma FROM cat_molecula')->fetchAll(PDO::FETCH_COLUMN)), true);
     $posNoPos = [];
     $molCat = []; // COD GEN (moléculas) por COD AUF: descripción y COD GEN SIESA (= Cód. Medicar), que no se editan en la Maestra Tarifaria
-    foreach ($pdo->query('SELECT cod_gen_audifarma, pos_no_pos, descripcion_general, codigo_medicar, clasificacion_entrega, riesgo_dm, gestion_bodega, cantidad_tope FROM cat_molecula') as $r) {
+    foreach ($pdo->query('SELECT cod_gen_audifarma, pos_no_pos, descripcion_general, codigo_medicar, clasificacion_entrega, riesgo_dm, gestion_bodega, cantidad_tope, forma_farmaceutica, concentracion_agrupada FROM cat_molecula') as $r) {
         $posNoPos[_u($r['cod_gen_audifarma'])] = $r['pos_no_pos'];
         // [3] [4]: tipo de riesgo DM y gestión Bodega / SAF del COD GEN (pedido del usuario, 2026-12-11), solo informativos en la Maestra Tarifaria
         $molCat[_u($r['cod_gen_audifarma'])] = [mb_strtoupper(trim((string) $r['descripcion_general'])) ?: null, trim((string) $r['codigo_medicar']) ?: null,
             trim((string) $r['clasificacion_entrega']) ?: null, trim((string) $r['riesgo_dm']) ?: null, trim((string) $r['gestion_bodega']) ?: null,
-            trim((string) $r['cantidad_tope']) ?: null]; // [5] cantidad tope del COD GEN (pedido del usuario, 2026-12-18)
+            trim((string) $r['cantidad_tope']) ?: null, // [5] cantidad tope del COD GEN (pedido del usuario, 2026-12-18)
+            trim((string) $r['forma_farmaceutica']) ?: null, trim((string) $r['concentracion_agrupada']) ?: null]; // [6] [7] para la API de la Maestra
     }
     // Laboratorio (pedido del usuario, 2026-12-18): el código es el último número del PLU (COD_PRES_LAB); el nombre sale del catálogo
     // Laboratorios (código eliminado o inactivo por repetido: el laboratorio activo que le corresponde, ver nt_laboratorio_resolver)
@@ -616,6 +621,10 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
         $siesaLinea['riesgo_dm'] = $molCat[$e][3] ?? null;
         $siesaLinea['gestion_bodega'] = $molCat[$e][4] ?? null;
         $siesaLinea['cantidad_tope'] = $molCat[$e][5] ?? null;
+        // API de la Maestra: forma farmacéutica y concentración agrupada del catálogo COD GEN; nombre comercial de la Maestra Mutual por el CUM
+        $siesaLinea['forma_farmaceutica'] = $molCat[$e][6] ?? null;
+        $siesaLinea['concentracion_agrupada'] = $molCat[$e][7] ?? null;
+        $siesaLinea['nombre_comercial'] = $nombreMutual[_u($d)] ?? null;
         // laboratorio: por el PLU de cada fila; la línea sin PLU en SIESA (recién creada) usa el que se guardó al crearla
         $labGuardado = trim((string) ($it['laboratorio_codigo'] ?? '')) ?: null;
         $labDe = fn($plu) => $labResolver(nt_laboratorio_de_plu((string) $plu) ?? $labGuardado);
@@ -779,13 +788,17 @@ function _nt_siesa_item(array $deLinea, array $est): array {
     foreach ($vis as $plu => $r) {
         $porPlu[$plu] = ['referencia_siesa' => $etq($r),
             'ffm_rips' => trim((string) $r['ffm']) ?: null, 'umm_rips' => trim((string) $r['umm']) ?: null, 'upr_rips' => trim((string) $r['upr']) ?: null,
-            'descripcion_siesa' => trim((string) $r['descripcion']) ?: null, 'atc' => trim((string) ($r['atc'] ?? '')) ?: null, '_mt' => ($est[$plu] ?? 0) === 1];
+            'descripcion_siesa' => trim((string) $r['descripcion']) ?: null, 'atc' => trim((string) ($r['atc'] ?? '')) ?: null,
+            'cum_auxiliar' => trim((string) ($r['cum_aux'] ?? '')) ?: null, 'unidad_orden' => trim((string) ($r['unidad_orden'] ?? '')) ?: null,
+            'tipo_inventario' => trim((string) ($r['tipo_inventario'] ?? '')) ?: null, '_mt' => ($est[$plu] ?? 0) === 1];
     }
     return ['_plus' => array_values(array_unique(array_map(fn($r) => _u($r['referencia']), $usar))), 'referencia_siesa' => $refs ? implode(', ', $refs) : null,
             '_plus_mt' => array_intersect_key($est, $deLinea), // estado en la Maestra Tarifaria de todos los PLU de la línea
             'ffm_rips' => $rips('ffm'), 'umm_rips' => $rips('umm'), 'upr_rips' => $rips('upr'),
             // DESCRIPCION COMPLETA: la descripción del ítem en el Maestro SIESA (la del PLU)
-            'descripcion_siesa' => $rips('descripcion'), 'atc' => $rips('atc'), '_por_plu' => $porPlu];
+            'descripcion_siesa' => $rips('descripcion'), 'atc' => $rips('atc'),
+            // API de la Maestra: datos del ítem SIESA (CUM auxiliar = MED-CODIGO GENERICO AUXILIAR)
+            'cum_auxiliar' => $rips('cum_aux'), 'unidad_orden' => $rips('unidad_orden'), 'tipo_inventario' => $rips('tipo_inventario'), '_por_plu' => $porPlu];
 }
 
 /**
