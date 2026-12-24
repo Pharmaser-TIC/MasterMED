@@ -103,6 +103,11 @@ function nt_tipo_producto(string $cumFacturar): string {
     return (str_contains($cumFacturar, '-') || mb_strlen($cumFacturar) > 14) ? '714' : '799';
 }
 
+/** CUM auxiliar: expediente a 9 dígitos y consecutivo a 2 (20112029-1 → 020112029-01); null si no es un CUM. */
+function nt_cum_auxiliar(string $cum): ?string {
+    return preg_match('/^(\d+)-(\d+)$/', trim($cum), $p) ? sprintf('%09s-%02s', $p[1], $p[2]) : null;
+}
+
 function _u(?string $v): string { return mb_strtoupper(trim((string) $v)); }
 
 /**
@@ -206,7 +211,7 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
 
     $siesa = [];
     $st = $pdo->prepare("SELECT cum, referencia, descripcion, grupo_impositivo, estado, forma_farmaceutica_rips AS ffm, concentracion_rips AS umm, unidad_medida_rips AS upr, codigo_atc AS atc,
-                                codigo_generico_auxiliar AS cum_aux, unidad_orden, tipo_inventario
+                                unidad_orden, tipo_inventario
                          FROM ref_siesa_item WHERE carga_id = ? AND cum IN ($sub) ORDER BY id");
     $st->execute([$cargas['MAESTRO_SIESA']]);
     foreach ($st as $r) {
@@ -220,7 +225,7 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
     // MED-CODIGO GENERICO AUDIFARMA del ítem.
     $siesaGen = [];
     $st = $pdo->prepare("SELECT cod_gen_audifarma, referencia, descripcion, estado, forma_farmaceutica_rips AS ffm, concentracion_rips AS umm, unidad_medida_rips AS upr, codigo_atc AS atc,
-                                codigo_generico_auxiliar AS cum_aux, unidad_orden, tipo_inventario
+                                unidad_orden, tipo_inventario
                          FROM ref_siesa_item WHERE carga_id = ? AND cod_gen_audifarma IN ($sub) ORDER BY id");
     $st->execute([$cargas['MAESTRO_SIESA']]);
     foreach ($st as $r) $siesaGen[_u($r['cod_gen_audifarma'])][] = $r;
@@ -625,6 +630,7 @@ function nt_calcular(PDO $pdo, bool $refrescar = false): array {
         $siesaLinea['forma_farmaceutica'] = $molCat[$e][6] ?? null;
         $siesaLinea['concentracion_agrupada'] = $molCat[$e][7] ?? null;
         $siesaLinea['nombre_comercial'] = $nombreMutual[_u($d)] ?? null;
+        $siesaLinea['cum_auxiliar'] = nt_cum_auxiliar($d);
         // laboratorio: por el PLU de cada fila; la línea sin PLU en SIESA (recién creada) usa el que se guardó al crearla
         $labGuardado = trim((string) ($it['laboratorio_codigo'] ?? '')) ?: null;
         $labDe = fn($plu) => $labResolver(nt_laboratorio_de_plu((string) $plu) ?? $labGuardado);
@@ -789,7 +795,7 @@ function _nt_siesa_item(array $deLinea, array $est): array {
         $porPlu[$plu] = ['referencia_siesa' => $etq($r),
             'ffm_rips' => trim((string) $r['ffm']) ?: null, 'umm_rips' => trim((string) $r['umm']) ?: null, 'upr_rips' => trim((string) $r['upr']) ?: null,
             'descripcion_siesa' => trim((string) $r['descripcion']) ?: null, 'atc' => trim((string) ($r['atc'] ?? '')) ?: null,
-            'cum_auxiliar' => trim((string) ($r['cum_aux'] ?? '')) ?: null, 'unidad_orden' => trim((string) ($r['unidad_orden'] ?? '')) ?: null,
+            'unidad_orden' => trim((string) ($r['unidad_orden'] ?? '')) ?: null,
             'tipo_inventario' => trim((string) ($r['tipo_inventario'] ?? '')) ?: null, '_mt' => ($est[$plu] ?? 0) === 1];
     }
     return ['_plus' => array_values(array_unique(array_map(fn($r) => _u($r['referencia']), $usar))), 'referencia_siesa' => $refs ? implode(', ', $refs) : null,
@@ -797,8 +803,8 @@ function _nt_siesa_item(array $deLinea, array $est): array {
             'ffm_rips' => $rips('ffm'), 'umm_rips' => $rips('umm'), 'upr_rips' => $rips('upr'),
             // DESCRIPCION COMPLETA: la descripción del ítem en el Maestro SIESA (la del PLU)
             'descripcion_siesa' => $rips('descripcion'), 'atc' => $rips('atc'),
-            // API de la Maestra: datos del ítem SIESA (CUM auxiliar = MED-CODIGO GENERICO AUXILIAR)
-            'cum_auxiliar' => $rips('cum_aux'), 'unidad_orden' => $rips('unidad_orden'), 'tipo_inventario' => $rips('tipo_inventario'), '_por_plu' => $porPlu];
+            // API de la Maestra: datos del ítem SIESA
+            'unidad_orden' => $rips('unidad_orden'), 'tipo_inventario' => $rips('tipo_inventario'), '_por_plu' => $porPlu];
 }
 
 /**
